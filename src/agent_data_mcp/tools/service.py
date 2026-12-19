@@ -349,6 +349,10 @@ class DataMcpService:
         audit_context: AuditContext | None,
         **scope: Any,
     ) -> None:
+        node_results = result.get("node_results", {})
+        common_count = len(result.get("results", []))
+        if result.get("results_omitted") == "see_node_results" and len(node_results) == 1:
+            common_count = len(next(iter(node_results.values())))
         audit_logger.emit(
             AuditEvent(
                 event_type=event_type,
@@ -366,7 +370,8 @@ class DataMcpService:
                     "observed_nodes": result.get("observed_nodes"),
                     "ck_version": result.get("ck_version"),
                     "schema_fingerprint": result.get("schema_fingerprint"),
-                    "result_count": len(result.get("results", [])),
+                    "result_count": common_count,
+                    "node_result_count": sum(len(rows) for rows in node_results.values()),
                     "difference_count": len(result.get("differences", [])),
                     "resource_metadata_anomaly_count": len(result.get("resource_metadata_anomalies", [])),
                     **scope,

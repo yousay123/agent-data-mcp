@@ -15,6 +15,7 @@ import {followupProcessingFailure} from './followup-processing-failure.js';
 import {inspectRegisteredResources} from './registered-resource-inspection.js';
 import { safeNativeTiming } from '../result-agent/native-timing.js';
 import { requestServiceJson } from './service-transport.js';
+import { ACCESS_AUDIT_MAX_BYTES, accessAuditLimitReceipt, isAccessAuditTool, serializeAccessAuditMessage, validAccessAuditId } from './access-audit-response.js';
 import { sanitizeMetadataSearchResult } from './metadata-search-result.js';
 import { safeValidationDiagnostics, validationExceptionGuidance, validationFailureReceipt } from './validation-diagnostics.js';
 import { analysisOutcomeFor } from './analysis-outcome.js';
@@ -112,10 +113,15 @@ function send(message) {
   process.stdout.write(`${JSON.stringify(message)}\n`);
 }
 
-function ok(id, result) {
+function ok(id, result, auditId) {
   const context = modelEgressContext.getStore();
-  send({ jsonrpc: '2.0', id, result: context?.protected
-    ? receiptOnlyToolResult(context.name, result, context.caller) : result });
+  const message = { jsonrpc: '2.0', id, result: context?.protected
+    ? receiptOnlyToolResult(context.name, result, context.caller) : result };
+  if (isAccessAuditTool(context?.name)) {
+    process.stdout.write(serializeAccessAuditMessage(message, auditId));
+    return;
+  }
+  send(message);
 }
 
 function error(id, code, message, data) {
@@ -648,11 +654,11 @@ function serviceHeaders(runtimeConfig) {
   return headers;
 }
 
-function postJsonOverUnixSocket(socketPath, path, payload, runtimeConfig) {
-  return requestServiceJson({socketPath,path,payload,headers:serviceHeaders(runtimeConfig)});
+function postJsonOverUnixSocket(socketPath, path, payload, runtimeConfig, maxResponseBytes) {
+  return requestServiceJson({socketPath,path,payload,headers:serviceHeaders(runtimeConfig),maxResponseBytes});
 }
 
-function postJsonOverUrl(endpoint, payload, runtimeConfig) {
+function postJsonOverUrl(endpoint, payload, runtimeConfig, maxResponseBytes) {
   if (endpoint.startsWith('data:')) {
     return fetch(endpoint, {
       method: 'POST',
@@ -660,7 +666,7 @@ function postJsonOverUrl(endpoint, payload, runtimeConfig) {
       body: JSON.stringify(payload),
     });
   }
-  return requestServiceJson({url:endpoint,payload,headers:serviceHeaders(runtimeConfig)});
+  return requestServiceJson({url:endpoint,payload,headers:serviceHeaders(runtimeConfig),maxResponseBytes});
 }
 
 function discardStagedOutboundArtifact(path) {
@@ -1762,10 +1768,14 @@ async function callSnapshotService(kind, caller, payload, runtimeConfig) {
     // caller-selected service boundary.
     const serviceConfig = kind === 'searchSnapshot' ? hostRuntimeConfig : runtimeConfig;
     const socketPath = serviceSocketPath(serviceConfig);
+    const maxBytes = isAudit ? ACCESS_AUDIT_MAX_BYTES : undefined;
     response = socketPath
-      ? await postJsonOverUnixSocket(socketPath, servicePath(kind), payload, serviceConfig)
-      : await postJsonOverUrl(serviceEndpoint(kind, serviceConfig), payload, serviceConfig);
+      ? await postJsonOverUnixSocket(socketPath, servicePath(kind), payload, serviceConfig, maxBytes)
+      : await postJsonOverUrl(serviceEndpoint(kind, serviceConfig), payload, serviceConfig, maxBytes);
   } catch (err) {
+    if (isAudit && err?.message === 'data_mcp_service_response_too_large') {
+      return accessAuditLimitReceipt(err.auditId);
+    }
     return {
       status: 'error',
       ...(isAudit ? { result_class: 'inconclusive', verdict: 'inconclusive' } : {}),
@@ -2041,17 +2051,23 @@ async function handleToolCall(request) {
   }
 
   if (name === 'inspect_ck_subjects_by_table') {
-    ok(request.id, jsonTool(await callDataMcpService('subjectsByTable', caller, argsFrom(request), runtimeConfig)));
+    const body = await callDataMcpService('subjectsByTable', caller, argsFrom(request), runtimeConfig);
+    ok(request.id, body?.scope === 'configured_cluster' ? toolText(JSON.stringify(body)) : jsonTool(body),
+      validAccessAuditId(body?.audit_id));
     return;
   }
 
   if (name === 'inspect_ck_resources_by_subject') {
-    ok(request.id, jsonTool(await callDataMcpService('resourcesBySubject', caller, argsFrom(request), runtimeConfig)));
+    const body = await callDataMcpService('resourcesBySubject', caller, argsFrom(request), runtimeConfig);
+    ok(request.id, body?.scope === 'configured_cluster' ? toolText(JSON.stringify(body)) : jsonTool(body),
+      validAccessAuditId(body?.audit_id));
     return;
   }
 
   if (name === 'audit_ck_default_role_baseline') {
-    ok(request.id, jsonTool(await callDataMcpService('defaultRoleBaseline', caller, argsFrom(request), runtimeConfig)));
+    const body = await callDataMcpService('defaultRoleBaseline', caller, argsFrom(request), runtimeConfig);
+    ok(request.id, body?.scope === 'configured_cluster' ? toolText(JSON.stringify(body)) : jsonTool(body),
+      validAccessAuditId(body?.audit_id));
     return;
   }
 
@@ -2248,7 +2264,7 @@ function toolSchemas() {
     },
     {
       name: 'inspect_ck_subjects_by_table',
-      description: 'List effective direct and inherited SELECT holders for explicit ClickHouse tables. Check returned scope (single endpoint or configured cluster). Fixed template; never accepts SQL.',
+      description: 'List effective direct and inherited SELECT holders for explicit ClickHouse tables. Check returned scope. When cluster nodes are identical, results contains the common records and node_results_omitted points to results. Fixed template. Never accepts SQL.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -2263,7 +2279,7 @@ function toolSchemas() {
     },
     {
       name: 'inspect_ck_resources_by_subject',
-      description: 'List direct and inherited ClickHouse resources for explicit accounts or roles. Configured cluster results include resource_metadata_anomalies (orphan_grant or partial_presence); single_endpoint cannot prove cluster-wide absence. Fixed template; never accepts SQL.',
+      description: 'List direct and inherited ClickHouse resources for explicit accounts or roles. A configured cluster reports resource_metadata_anomalies. When results_omitted=see_node_results, read the representative node_results records and identical_nodes for coverage. single_endpoint cannot prove cluster-wide absence. Fixed template. Never accepts SQL.',
       inputSchema: {
         type: 'object',
         properties: {

@@ -7,12 +7,19 @@ import { requestServiceJson } from '../src/mcp/service-transport.js';
 
 const root=mkdtempSync(join(process.platform==='win32'?tmpdir():'/tmp','dm-transport-'));
 const payload={marker:'unit'},large='U'.repeat(131071);
+const auditId='access_audit_'+'d'.repeat(32);
 let endedHang;
 const hangClosed=new Promise(resolve=>{endedHang=resolve;});
 const handler=(req,res)=>{
   let body='';req.on('data',b=>body+=b);req.once('end',()=>{
     assert.deepEqual(JSON.parse(body),payload);
     if(req.url==='/hang'){res.once('close',endedHang);return;}
+    if(req.url==='/oversized-chunked'||req.url==='/oversized-declared'||req.url==='/oversized-invalid-id'){
+      const data=JSON.stringify({large});
+      const headers={'content-type':'application/json','x-data-mcp-audit-id':req.url==='/oversized-invalid-id'?'PRIVATE_HEADER':auditId};
+      if(req.url==='/oversized-declared')headers['content-length']=Buffer.byteLength(data);
+      res.writeHead(200,headers);res.write(data);res.end();return;
+    }
     res.writeHead(req.url==='/error'?503:200,{'content-type':'application/json'});
     if(req.url==='/cut'){res.write('{');setTimeout(()=>res.destroy(),5);return;}
     res.end(req.url==='/error'?'PRIVATE_ERROR_BODY':JSON.stringify({large}));
@@ -34,11 +41,21 @@ try {
   ]),e=>e.message==='data_mcp_service_transport_timeout').finally(()=>clearTimeout(settleTimer));
   let timer;
   await Promise.race([hangClosed,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('timeout did not close socket')),1000);})]).finally(()=>clearTimeout(timer));
+  for(const path of ['/oversized-chunked','/oversized-declared']){
+    await assert.rejects(requestServiceJson({url:url+path,payload,timeoutMs:1000,maxResponseBytes:1024}),
+      e=>e.message==='data_mcp_service_response_too_large'&&e.auditId===auditId);
+  }
+  await assert.rejects(requestServiceJson({url:url+'/oversized-invalid-id',payload,timeoutMs:1000,maxResponseBytes:1024}),
+    e=>e.message==='data_mcp_service_response_too_large'&&e.auditId===undefined&&!e.message.includes('PRIVATE_HEADER'));
+  assert.equal((await requestServiceJson({url:url+'/good',payload,timeoutMs:1000})).ok,true);
   if(process.platform!=='win32'){
     const socketPath=join(root,'api.sock');unix=createServer(handler);
     await new Promise(resolve=>unix.listen(socketPath,resolve));
     assert.equal((await requestServiceJson({socketPath,path:'/good',payload,timeoutMs:1000})).ok,true);
     await assert.rejects(requestServiceJson({socketPath,path:'/cut',payload,timeoutMs:1000}),/transport_failed/);
+    await assert.rejects(requestServiceJson({socketPath,path:'/oversized-chunked',payload,timeoutMs:1000,maxResponseBytes:1024}),
+      e=>e.message==='data_mcp_service_response_too_large'&&e.auditId===auditId);
+    assert.equal((await requestServiceJson({socketPath,path:'/good',payload,timeoutMs:1000})).ok,true);
   }
   await assert.rejects(requestServiceJson({url:'not-a-url-PRIVATE',payload,timeoutMs:1000}),e=>e.message==='data_mcp_service_transport_failed');
   console.log('service transport: HTTP/Unix exact body, half response, timeout/socket cleanup and redacted failures passed');

@@ -178,7 +178,7 @@ def search_dlc_tables_for_user(
 def inspect_ck_subjects_by_table(
     target_tables: list[str], ctx: Context | None = None
 ) -> dict[str, Any]:
-    """List direct/inherited ClickHouse access holders for explicit tables; check returned scope."""
+    """List direct/inherited ClickHouse holders. Identical cluster nodes share the records in results."""
     identity = _required_hidden_identity(ctx)
     return service.inspect_ck_subjects_by_table(
         request_user_union_id=identity["request_user_union_id"],
@@ -195,7 +195,7 @@ def inspect_ck_resources_by_subject(
     target_roles: list[str] | None = None,
     ctx: Context | None = None,
 ) -> dict[str, Any]:
-    """List direct/inherited ClickHouse resources; configured cluster audits include resource_metadata_anomalies."""
+    """List direct/inherited ClickHouse resources. Read node_results when results_omitted is see_node_results."""
     identity = _required_hidden_identity(ctx)
     return service.inspect_ck_resources_by_subject(
         request_user_union_id=identity["request_user_union_id"],
