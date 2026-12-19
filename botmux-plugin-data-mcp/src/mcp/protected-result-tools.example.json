@@ -1,0 +1,64 @@
+{
+  "data-mcp": {
+    "hostStatusVisible": true,
+    "resourceOpaque": true,
+    "cardTitleOnly": true,
+    "tools": {
+      "validate_sql_for_user": {
+        "mode": "projected-status",
+        "projection": {
+          "schemaVersion": 1,
+          "successStatus": "success",
+          "failureStatus": "validation_error",
+          "successFields": {
+            "query_plan_id": {
+              "type": "string",
+              "pattern": "qplan_[A-Za-z0-9_-]{32}"
+            }
+          },
+          "issueSummaries": {
+            "sql_error": "SQL expression is invalid",
+            "parse_error": "SQL syntax is invalid",
+            "permission_denied": "Query permission denied",
+            "datasource_error": "Data source returned an error",
+            "datasource_unreachable": "Data source connection failed",
+            "datasource_timeout": "Data source request timed out",
+            "resource_limit_exceeded": "Query resource limit exceeded",
+            "internal_error": "Validation service internal error"
+          },
+          "multipleIssuesSummary": "Validation failed with multiple issue classes",
+          "diagnosticFields": {
+            "engine_error_name": {
+              "type": "string",
+              "pattern": "[A-Z][A-Z0-9_]{0,63}"
+            },
+            "engine_error_code": {
+              "type": "integer"
+            }
+          }
+        }
+      },
+      "run_query_for_user": "delivery",
+      "export_query_to_excel_file": "delivery",
+      "deliver_query_result_for_user": "delivery",
+      "continue_query_result_for_user": "delivery",
+      "get_query_delivery_status_for_user": {
+        "mode": "host-status",
+        "hostStatusVisible": true
+      },
+      "inspect_registered_resources_for_user": {
+        "mode": "host-status",
+        "hostStatusVisible": false
+      },
+      "data_mcp_identity_probe": "metadata",
+      "data_mcp_query_plan": "metadata",
+      "refresh_metadata_snapshot": "metadata",
+      "search_metadata_snapshot": "metadata",
+      "search_dlc_tables_for_user": "metadata",
+      "audit_ck_default_role_baseline": "metadata",
+      "inspect_ck_resources_by_subject": "metadata",
+      "inspect_ck_subjects_by_table": "metadata",
+      "run_ck_permission_metadata_for_user": "metadata"
+    }
+  }
+}

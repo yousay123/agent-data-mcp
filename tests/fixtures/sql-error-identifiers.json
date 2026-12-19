@@ -1,0 +1,242 @@
+[
+  {
+    "name": "identifier",
+    "error_name": "UNKNOWN_IDENTIFIER",
+    "message": "Unknown identifier: synthetic_missing",
+    "sql": "SELECT synthetic_missing FROM synthetic.events",
+    "expected": [
+      "synthetic_missing"
+    ]
+  },
+  {
+    "name": "expression",
+    "error_name": "UNKNOWN_IDENTIFIER",
+    "message": "Unknown expression identifier `synthetic_missing` in scope SELECT synthetic_other FROM synthetic.events",
+    "sql": "SELECT synthetic_missing, synthetic_other FROM synthetic.events",
+    "expected": [
+      "synthetic_missing"
+    ]
+  },
+  {
+    "name": "function",
+    "error_name": "UNKNOWN_FUNCTION",
+    "message": "Unknown function synthetic_fn",
+    "sql": "SELECT synthetic_fn(value) FROM synthetic.events",
+    "expected": [
+      "synthetic_fn"
+    ]
+  },
+  {
+    "name": "aggregate",
+    "error_name": "UNKNOWN_AGGREGATE_FUNCTION",
+    "message": "Unknown aggregate function synthetic_agg",
+    "sql": "SELECT synthetic_agg(value) FROM synthetic.events",
+    "expected": [
+      "synthetic_agg"
+    ]
+  },
+  {
+    "name": "table",
+    "error_name": "UNKNOWN_TABLE",
+    "message": "Table synthetic.absent does not exist",
+    "sql": "SELECT value FROM synthetic.absent",
+    "expected": [
+      "synthetic.absent"
+    ]
+  },
+  {
+    "name": "quoted_table",
+    "error_name": "UNKNOWN_TABLE",
+    "message": "Unknown table `synthetic`.`absent`",
+    "sql": "SELECT value FROM `synthetic`.`absent`",
+    "expected": [
+      "synthetic.absent"
+    ]
+  },
+  {
+    "name": "keyword_database",
+    "error_name": "UNKNOWN_TABLE",
+    "message": "Unknown table sample.absent",
+    "sql": "SELECT value FROM `sample`.absent",
+    "expected": [
+      "sample.absent"
+    ]
+  },
+  {
+    "name": "database",
+    "error_name": "UNKNOWN_DATABASE",
+    "message": "Database synthetic_absent does not exist",
+    "sql": "SELECT value FROM synthetic_absent.events",
+    "expected": [
+      "synthetic_absent"
+    ]
+  },
+  {
+    "name": "no_column",
+    "error_name": "NO_SUCH_COLUMN_IN_TABLE",
+    "message": "There is no column 'synthetic_missing' in table events",
+    "sql": "SELECT synthetic_missing FROM synthetic.events",
+    "expected": [
+      "synthetic_missing"
+    ]
+  },
+  {
+    "name": "ambiguous",
+    "error_name": "AMBIGUOUS_COLUMN_NAME",
+    "message": "Ambiguous column 'synthetic_key'",
+    "sql": "SELECT synthetic_key FROM synthetic.events",
+    "expected": [
+      "synthetic_key"
+    ]
+  },
+  {
+    "name": "missing_cap",
+    "error_name": "MISSING_COLUMNS",
+    "message": "Missing columns: 'missing_a' 'missing_b' 'missing_a' 'missing_c' 'missing_d' while processing query: SELECT harmless FROM synthetic.events",
+    "sql": "SELECT missing_a, missing_b, missing_c, missing_d, harmless FROM synthetic.events",
+    "expected": [
+      "missing_a",
+      "missing_b",
+      "missing_c"
+    ]
+  },
+  {
+    "name": "literal",
+    "error_name": "UNKNOWN_IDENTIFIER",
+    "message": "Unknown identifier: synthetic_hidden",
+    "sql": "SELECT 'synthetic_hidden', value FROM synthetic.events",
+    "expected": null
+  },
+  {
+    "name": "escaped_literal",
+    "error_name": "UNKNOWN_IDENTIFIER",
+    "message": "Unknown identifier: synthetic_hidden",
+    "sql": "SELECT 'escaped\\' synthetic_hidden', value FROM synthetic.events",
+    "expected": null
+  },
+  {
+    "name": "heredoc",
+    "error_name": "UNKNOWN_IDENTIFIER",
+    "message": "Unknown identifier: synthetic_hidden",
+    "sql": "SELECT $$synthetic_hidden$$, value FROM synthetic.events",
+    "expected": null
+  },
+  {
+    "name": "line_comment",
+    "error_name": "UNKNOWN_IDENTIFIER",
+    "message": "Unknown identifier: synthetic_hidden",
+    "sql": "SELECT value FROM synthetic.events -- synthetic_hidden\n",
+    "expected": null
+  },
+  {
+    "name": "block_comment",
+    "error_name": "UNKNOWN_IDENTIFIER",
+    "message": "Unknown identifier: synthetic_hidden",
+    "sql": "SELECT value /* synthetic_hidden */ FROM synthetic.events",
+    "expected": null
+  },
+  {
+    "name": "hash_comment",
+    "error_name": "UNKNOWN_IDENTIFIER",
+    "message": "Unknown identifier: synthetic_hidden",
+    "sql": "SELECT value FROM synthetic.events # synthetic_hidden\n",
+    "expected": null
+  },
+  {
+    "name": "substring",
+    "error_name": "UNKNOWN_IDENTIFIER",
+    "message": "Unknown identifier: synthetic_key",
+    "sql": "SELECT synthetic_key_suffix FROM synthetic.events",
+    "expected": null
+  },
+  {
+    "name": "runtime_parse",
+    "error_name": "CANNOT_PARSE_TEXT",
+    "message": "Unknown identifier: synthetic_key",
+    "sql": "SELECT synthetic_key FROM synthetic.events",
+    "expected": null
+  },
+  {
+    "name": "runtime_throw",
+    "error_name": "FUNCTION_THROW_IF_VALUE_IS_NON_ZERO",
+    "message": "Unknown identifier: synthetic_key",
+    "sql": "SELECT synthetic_key FROM synthetic.events",
+    "expected": null
+  },
+  {
+    "name": "bad_format",
+    "error_name": "UNKNOWN_IDENTIFIER",
+    "message": "Unknown identifier: `bad-name`",
+    "sql": "SELECT `bad-name` FROM synthetic.events",
+    "expected": null
+  },
+  {
+    "name": "not_submitted",
+    "error_name": "UNKNOWN_IDENTIFIER",
+    "message": "Unknown identifier: synthetic_private",
+    "sql": "SELECT value FROM synthetic.events",
+    "expected": null
+  },
+  {
+    "name": "probe_alias_not_submitted",
+    "error_name": "UNKNOWN_IDENTIFIER",
+    "message": "Unknown identifier: _mcp_query_probe",
+    "sql": "SELECT value FROM synthetic.events",
+    "expected": null
+  },
+  {
+    "name": "qualified_prefix",
+    "error_name": "UNKNOWN_IDENTIFIER",
+    "message": "Unknown identifier: synthetic.events",
+    "sql": "SELECT synthetic.events.value FROM synthetic.events_alias",
+    "expected": null
+  },
+  {
+    "name": "quoted_identifier",
+    "error_name": "UNKNOWN_IDENTIFIER",
+    "message": "Unknown identifier: 'synthetic_key'",
+    "sql": "SELECT \"synthetic_key\" FROM synthetic.events",
+    "expected": [
+      "synthetic_key"
+    ]
+  },
+  {
+    "name": "embedded_quote_invalid",
+    "error_name": "UNKNOWN_IDENTIFIER",
+    "message": "Unknown identifier: `synthetic_\"key`",
+    "sql": "SELECT synthetic_key FROM synthetic.events",
+    "expected": null
+  },
+  {
+    "name": "unterminated_error_quote",
+    "error_name": "UNKNOWN_IDENTIFIER",
+    "message": "Unknown identifier: 'synthetic_key",
+    "sql": "SELECT synthetic_key FROM synthetic.events",
+    "expected": null
+  },
+  {
+    "name": "quoted_error_with_junk",
+    "error_name": "UNKNOWN_IDENTIFIER",
+    "message": "Unknown identifier: `synthetic_key`-suffix",
+    "sql": "SELECT synthetic_key FROM synthetic.events",
+    "expected": null
+  },
+  {
+    "name": "no_column_with_name",
+    "error_name": "NO_SUCH_COLUMN_IN_TABLE",
+    "message": "There is no column with name 'synthetic_key' in table events",
+    "sql": "SELECT synthetic_key FROM synthetic.events",
+    "expected": [
+      "synthetic_key"
+    ]
+  },
+  {
+    "name": "missing_list_stops_at_close",
+    "error_name": "MISSING_COLUMNS",
+    "message": "Missing columns: ['missing_a'] synthetic_echo",
+    "sql": "SELECT missing_a, synthetic_echo FROM synthetic.events",
+    "expected": [
+      "missing_a"
+    ]
+  }
+]

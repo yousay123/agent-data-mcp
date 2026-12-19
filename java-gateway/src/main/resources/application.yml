@@ -1,0 +1,13 @@
+server:
+  address: ${DATA_MCP_GATEWAY_BIND_ADDRESS:127.0.0.1}
+  port: 8080
+
+spring:
+  application:
+    name: agent-data-mcp-gateway
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus

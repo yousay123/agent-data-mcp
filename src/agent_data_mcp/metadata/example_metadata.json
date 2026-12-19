@@ -1,0 +1,59 @@
+[
+  {
+    "database": "analytics",
+    "table": "metadata_dictionary",
+    "description": "Synthetic metadata example",
+    "partition_fields": [
+      "ds"
+    ],
+    "columns": [
+      {
+        "name": "ds",
+        "type": "String"
+      },
+      {
+        "name": "sample_key",
+        "type": "String"
+      },
+      {
+        "name": "sample_description",
+        "type": "String"
+      }
+    ]
+  },
+  {
+    "database": "demo",
+    "table": "events_daily",
+    "description": "Synthetic daily observations",
+    "partition_fields": [
+      "dt"
+    ],
+    "columns": [
+      {
+        "name": "dt",
+        "type": "String"
+      },
+      {
+        "name": "entity_id",
+        "type": "String"
+      },
+      {
+        "name": "event_id",
+        "type": "String",
+        "sensitive": true
+      },
+      {
+        "name": "status",
+        "type": "String"
+      },
+      {
+        "name": "amount",
+        "type": "Decimal(18,2)"
+      },
+      {
+        "name": "channel",
+        "type": "String"
+      }
+    ]
+  }
+]
