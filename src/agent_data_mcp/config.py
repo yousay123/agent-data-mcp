@@ -114,6 +114,9 @@ class Settings(BaseSettings):
     access_audit_allowed_union_ids: str = Field(
         default="", alias="DATA_MCP_ACCESS_AUDIT_ALLOWED_UNION_IDS"
     )
+    access_audit_cluster_nodes: str = Field(
+        default="", alias="DATA_MCP_ACCESS_AUDIT_CLUSTER_NODES"
+    )
     access_audit_max_rows: int = Field(
         default=100_000, alias="DATA_MCP_ACCESS_AUDIT_MAX_ROWS", ge=1, le=1_000_000
     )

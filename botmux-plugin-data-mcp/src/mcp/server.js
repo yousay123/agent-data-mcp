@@ -2243,12 +2243,12 @@ function toolSchemas() {
     },
     {
       name: 'audit_ck_default_role_baseline',
-      description: 'Schedule-only entry-point DEFAULT ROLE ALL baseline. Returns anomalous account names only.',
+      description: 'Schedule-only DEFAULT ROLE ALL baseline in the returned audit scope. Returns anomalies only.',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     },
     {
       name: 'inspect_ck_subjects_by_table',
-      description: 'List effective direct and inherited SELECT holders for explicit ClickHouse tables from one entry point. Fixed template; never accepts SQL.',
+      description: 'List effective direct and inherited SELECT holders for explicit ClickHouse tables. Check returned scope (single endpoint or configured cluster). Fixed template; never accepts SQL.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -2263,7 +2263,7 @@ function toolSchemas() {
     },
     {
       name: 'inspect_ck_resources_by_subject',
-      description: 'List direct and inherited ClickHouse resources for explicit accounts or roles from one entry point. Fixed template; never accepts SQL.',
+      description: 'List direct and inherited ClickHouse resources for explicit accounts or roles. Configured cluster results include resource_metadata_anomalies (orphan_grant or partial_presence); single_endpoint cannot prove cluster-wide absence. Fixed template; never accepts SQL.',
       inputSchema: {
         type: 'object',
         properties: {

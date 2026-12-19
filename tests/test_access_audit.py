@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import re
+from copy import deepcopy
 from dataclasses import replace
 from typing import Any
 
@@ -11,6 +13,7 @@ from agent_data_mcp.access_audit import (
     AccessInspectionAuditor,
     _inspection_result,
 )
+from agent_data_mcp.access_audit_cluster import AuditCluster
 from agent_data_mcp.config import Settings
 from agent_data_mcp.db.query_executor import ClickHouseJdbcTarget
 from agent_data_mcp.dependencies import build_container
@@ -1206,3 +1209,290 @@ def test_default_role_baseline_audits_union_allowlist_rejection(monkeypatch) -> 
     assert rejected[0].detail["caller_source"] == "schedule_creator"
     assert rejected[0].detail["task_id"] == "task-denied"
     assert rejected[0].detail["turn_id"] == "turn-denied"
+
+
+ENTRY = ClickHouseJdbcTarget("http://entry.example.invalid:8123/", "default", "audit_reader", "synthetic-password")
+NODES = [
+    {"shard": 1, "replica": 1, "hostname": "sample-one", "endpoint": "http://first.example.invalid:8123/"},
+    {"shard": 1, "replica": 2, "hostname": "sample-two", "endpoint": "http://second.example.invalid:8123/"},
+]
+NODE_IDS = ["node_1_1", "node_1_2"]
+CONFIG = {"cluster": "sample_cluster", "nodes": NODES}
+
+
+def _grant(table, *, user=None, role="role_reader", access_type="SELECT", revoke=0):
+    return {
+        "user_name": user, "role_name": role, "access_type": access_type,
+        "database": "demo" if table else None, "table": table, "column": None,
+        "is_partial_revoke": revoke, "grant_option": 0,
+    }
+
+
+def _table(name):
+    return {"database": "demo", "name": name, "engine": "MergeTree", "engine_full": "MergeTree() ORDER BY id"}
+
+
+def _snapshots():
+    snapshots = {node: _base_rows() for node in NODE_IDS}
+    for snapshot in snapshots.values():
+        snapshot["grants"].append(_grant(None, user=ENTRY.user, role=None, access_type="SHOW TABLES"))
+        snapshot["users"].append({"name": ENTRY.user, "default_roles_all": 1, "default_roles_list": [], "default_roles_except": []})
+    return snapshots
+
+
+class SyntheticCluster:
+    def __init__(self, snapshots=None):
+        self.snapshots = snapshots or _snapshots()
+        self.calls: list[tuple[str, str]] = []
+        self.redirect: dict[str, str] = {}
+        self.modify = lambda node, sql, payload: payload
+        self.topology_calls = 0
+
+    def fetch(self, target, sql, query_id, timeout, settings):
+        assert (target.user, target.password, target.database) == (ENTRY.user, ENTRY.password, ENTRY.database)
+        assert settings["result_overflow_mode"] == "throw"
+        assert "clusterAllReplicas" not in sql and "remote(" not in sql
+        assert ENTRY.password not in sql
+        self.calls.append((target.endpoint, sql))
+        node = NODE_IDS[0] if target.endpoint == ENTRY.endpoint else next(
+            name for name, record in zip(NODE_IDS, NODES) if record["endpoint"] == target.endpoint
+        )
+        node = self.redirect.get(node, node)
+        identity = {"audit_host": NODES[NODE_IDS.index(node)]["hostname"], "audit_user": target.user}
+        snapshot = self.snapshots[node]
+        if "system.clusters" in sql:
+            self.topology_calls += 1
+            assert "cluster = 'sample_cluster'" in sql
+            data = [{**identity, "shard_num": 1, "replica_num": i+1,
+                     "host_name": record["hostname"], "port": 9000, "is_local": int(name == node)}
+                    for i, (name, record) in enumerate(zip(NODE_IDS, NODES))]
+        else:
+            fields = re.search(r"groupArray\(\d+\)\(tuple\(([^)]+)\)\)", sql)
+            assert fields, sql
+            columns = fields.group(1).split(", ")
+            if "version()" in sql:
+                records = [{"version": "23.8.9.1"}]
+            elif "system.columns" in sql and "table = 'tables'" in sql:
+                records = [{"database": "system", "table": "tables", "name": name, "type": "String", "position": pos}
+                           for pos, name in enumerate(("database", "name", "engine", "engine_full"), 1)]
+            elif "system.columns" in sql:
+                records = _schema_rows()
+                for pos, row in enumerate(records, 1):
+                    row["position"] = pos
+                records.reverse()  # Aggregate ordering is not guaranteed.
+            elif "system.role_grants" in sql:
+                records = snapshot["role_grants"]
+            elif "system.grants" in sql:
+                records = snapshot["grants"]
+            elif "system.users" in sql:
+                records = snapshot["users"]
+            elif "system.tables" in sql:
+                records = snapshot["tables"]
+                if "engine = 'Distributed'" in sql:
+                    records = [row for row in records if row["engine"] == "Distributed"]
+                if "(database, name) IN (" in sql:
+                    pairs = set(re.findall(r"\('([^']+)', '([^']+)'\)", sql))
+                    records = [row for row in records if (row["database"], row["name"]) in pairs]
+            else:
+                raise AssertionError(sql)
+            data = [{**identity, "audit_count": str(len(records)), "audit_rows": [[record[column] for column in columns] for record in records]}]
+        return {"data": self.modify(node, sql, deepcopy(data))}
+
+    def auditor(self, config=CONFIG, max_rows=100_000):
+        settings = Settings(DATA_MCP_ACCESS_AUDIT_CLUSTER_NODES=json.dumps(config), DATA_MCP_ACCESS_AUDIT_MAX_ROWS=max_rows)
+        return AccessInspectionAuditor(settings, ENTRY, self.fetch)
+
+    def resources(self, config=CONFIG, max_rows=100_000):
+        return self.auditor(config, max_rows).resources_by_subject(target_accounts=["reader"], target_roles=[])
+
+
+def test_complete_cluster_distinguishes_orphan_and_partial_presence():
+    rows = _snapshots()
+    for snapshot in rows.values():
+        snapshot["grants"].extend([_grant("missing_everywhere"), _grant("one_node_only")])
+    rows[NODE_IDS[0]]["tables"].append(_table("one_node_only"))
+    cluster = SyntheticCluster(rows)
+    result = cluster.resources()
+    assert result["status"] == "success" and result["verdict"] == "partial"
+    assert result["scope"] == "configured_cluster" and result["cross_node_compared"] is True
+    assert result["expected_nodes"] == result["observed_nodes"] == NODE_IDS
+    assert result["resource_metadata_anomalies"] == [
+        {"database": "demo", "table": "missing_everywhere", "kind": "orphan_grant", "present_on": [], "missing_on": NODE_IDS},
+        {"database": "demo", "table": "one_node_only", "kind": "partial_presence", "present_on": [NODE_IDS[0]], "missing_on": [NODE_IDS[1]]},
+    ]
+    for node_id, records in result["node_results"].items():
+        grants = {record["table"]: record["resource_kind"] for record in records if record["record_type"] == "grant"}
+        assert grants["missing_everywhere"] == "orphan"
+        assert grants["one_node_only"] == ("independent" if node_id == NODE_IDS[0] else "missing_on_node")
+        assert any(record.get("table") == "orders" for record in records)
+        assert not any(record.get("table") == "missing_everywhere" and record["record_type"] == "effective_table_access" for record in records)
+    assert result["differences"]
+    assert all(record["hostname"] not in json.dumps(result) for record in NODES)
+    assert ENTRY.password not in json.dumps(result)
+
+
+def test_complete_cluster_normal_grants_and_cross_node_grant_difference():
+    cluster = SyntheticCluster()
+    result = cluster.resources()
+    assert result["verdict"] == "consistent" and result["resource_metadata_anomalies"] == []
+    cluster.snapshots[NODE_IDS[1]]["grants"] = [row for row in cluster.snapshots[NODE_IDS[1]]["grants"] if row.get("role_name") != "role_reader"]
+    result = cluster.resources()
+    assert result["verdict"] == "partial" and result["differences"]
+    assert result["resource_metadata_anomalies"] == []
+
+
+def test_orphan_only_remains_visible_even_with_identical_grants():
+    cluster = SyntheticCluster()
+    for snapshot in cluster.snapshots.values():
+        snapshot["grants"].append(_grant("missing_everywhere"))
+    result = cluster.resources()
+    assert result["status"] == "success" and result["verdict"] == "partial"
+    assert result["differences"] == []
+    assert any(row.get("resource_kind") == "orphan" for row in result["results"])
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("identity", "cluster_identity_mismatch"), ("version", "cluster_version_mismatch"),
+    ("timeout", "TimeoutError"), ("topology", "cluster_topology_mismatch"),
+    ("overflow", "cluster_metadata_result_limit_exceeded"), ("truncated", "cluster_metadata_response_invalid"),
+])
+def test_incomplete_node_never_turns_into_orphan(fault, reason):
+    cluster = SyntheticCluster()
+    for snapshot in cluster.snapshots.values():
+        snapshot["grants"].append(_grant("missing_everywhere"))
+
+    def modify(node, sql, data):
+        if node != NODE_IDS[1]:
+            return data
+        if fault == "topology" and "system.clusters" in sql:
+            return data[:1]
+        if fault == "version" and "version()" in sql:
+            data[0]["audit_rows"] = [["23.8.10.1"]]
+        if "system.tables" in sql and "(database, name) IN" in sql:
+            if fault == "identity":
+                data[0]["audit_user"] = "different_user"
+            elif fault == "timeout":
+                raise TimeoutError("synthetic timeout")
+            elif fault == "overflow":
+                data[0]["audit_count"] = "100001"
+            elif fault == "truncated":
+                data[0]["audit_count"] = "2"
+        return data
+
+    cluster.modify = modify
+    result = cluster.resources()
+    assert result["status"] == "error" and result["verdict"] == "inconclusive"
+    assert result["results"] == [] and "resource_metadata_anomalies" not in result
+    assert any(error["reason"] == reason for error in result["node_errors"])
+
+
+def test_duplicate_endpoint_target_and_incomplete_config_fail_closed():
+    cluster = SyntheticCluster()
+    cluster.redirect[NODE_IDS[1]] = NODE_IDS[0]
+    assert cluster.resources()["node_errors"] == [{"node": NODE_IDS[1], "reason": "cluster_node_mismatch"}]
+    cluster = SyntheticCluster()
+    incomplete = {"cluster": CONFIG["cluster"], "nodes": NODES[:1]}
+    assert cluster.resources(incomplete)["node_errors"] == [{"node": "cluster", "reason": "cluster_topology_mismatch"}]
+    bad = deepcopy(CONFIG)
+    bad["nodes"][1]["endpoint"] = bad["nodes"][0]["endpoint"]
+    assert cluster.resources(bad)["node_errors"] == [{"node": "cluster", "reason": "invalid_cluster_config"}]
+
+
+def test_empty_metadata_without_caller_visibility_is_inconclusive():
+    cluster = SyntheticCluster()
+    for snapshot in cluster.snapshots.values():
+        snapshot["grants"].append(_grant("missing_everywhere"))
+    cluster.snapshots[NODE_IDS[1]]["grants"] = [row for row in cluster.snapshots[NODE_IDS[1]]["grants"] if row.get("user_name") != ENTRY.user]
+    result = cluster.resources()
+    assert result["verdict"] == "inconclusive" and result["results"] == []
+    assert result["node_errors"] == [{"node": NODE_IDS[1], "reason": "resource_visibility_unproven", "database": "demo", "table": "missing_everywhere"}]
+
+
+def test_topology_change_after_metadata_is_inconclusive():
+    cluster = SyntheticCluster()
+    def modify(node, sql, data):
+        if ("system.clusters" in sql and cluster.calls[-1][0] == ENTRY.endpoint
+            and any("system.tables" in previous for _, previous in cluster.calls)):
+            data[0]["port"] = 9001
+        return data
+    cluster.modify = modify
+    result = cluster.resources()
+    assert result["verdict"] == "inconclusive"
+    assert result["node_errors"] == [{"node": "cluster", "reason": "cluster_topology_mismatch"}]
+
+
+def test_cluster_mode_applies_to_existing_subject_and_baseline_tools():
+    auditor = SyntheticCluster().auditor()
+    for result in (auditor.subjects_by_table(target_tables=["demo.orders"]), auditor.default_role_baseline()):
+        assert result["status"] == "success" and result["scope"] == "configured_cluster"
+        assert result["expected_nodes"] == result["observed_nodes"] == NODE_IDS
+
+
+def test_caller_revocation_prevents_false_orphan_verdict():
+    cluster = SyntheticCluster()
+    for snapshot in cluster.snapshots.values():
+        snapshot["grants"].append(_grant("missing_everywhere"))
+    cluster.snapshots[NODE_IDS[1]]["grants"].append(
+        _grant("missing_everywhere", user=ENTRY.user, role=None, access_type="SHOW TABLES", revoke=1)
+    )
+    result = cluster.resources()
+    assert result["verdict"] == "inconclusive"
+    assert result["node_errors"][0]["reason"] == "resource_visibility_unproven"
+    assert "resource_metadata_anomalies" not in result
+
+
+def test_inconsistent_table_catalog_queries_are_not_proof_of_presence():
+    cluster = SyntheticCluster()
+    def modify(node, sql, data):
+        if node == NODE_IDS[0] and "system.tables" in sql and "(database, name) IN" in sql:
+            data[0]["audit_count"] = "0"
+            data[0]["audit_rows"] = []
+        return data
+    cluster.modify = modify
+    result = cluster.resources()
+    assert result["verdict"] == "inconclusive"
+    assert result["node_errors"] == [{"node": NODE_IDS[0], "reason": "cluster_metadata_changed"}]
+
+
+@pytest.mark.parametrize("endpoint", [
+    "http://new-user:synthetic-password@first.example.invalid:8123/",
+    "http://first.example.invalid:0/",
+    "http://first.example.invalid:8123/path",
+    "http://first.example.invalid:8123/?user=sample",
+])
+def test_unsafe_endpoint_config_is_rejected_before_queries(endpoint):
+    config = deepcopy(CONFIG)
+    config["nodes"][0]["endpoint"] = endpoint
+    cluster = SyntheticCluster()
+    result = cluster.resources(config)
+    assert result["node_errors"] == [{"node": "cluster", "reason": "invalid_cluster_config"}]
+    assert cluster.calls == []
+
+
+def test_empty_metadata_from_wrong_host_cannot_prove_absence():
+    cluster = SyntheticCluster()
+    # Grant one explicit resource that is absent from the second node. A reply
+    # with zero rows still has to prove which node and principal served it.
+    for snapshot in cluster.snapshots.values():
+        snapshot["grants"].append(_grant("missing_everywhere"))
+        snapshot["grants"] = [row for row in snapshot["grants"] if row.get("table") != "orders"]
+    def modify(node, sql, data):
+        if node == NODE_IDS[1] and "system.tables" in sql and "(database, name) IN" in sql:
+            assert data[0]["audit_count"] == "0"
+            data[0]["audit_host"] = NODES[0]["hostname"]
+        return data
+    cluster.modify = modify
+    result = cluster.resources()
+    assert result["verdict"] == "inconclusive"
+    assert result["node_errors"] == [{"node": NODE_IDS[1], "reason": "cluster_identity_mismatch"}]
+
+
+def test_cluster_aggregate_rejects_complete_but_over_limit_response():
+    cluster = AuditCluster.from_config(json.dumps(CONFIG), ENTRY, max_rows=2)
+    node = cluster.nodes[NODE_IDS[0]]
+    def fetch(target, sql):
+        assert target == node.target and "groupArray(3)" in sql
+        return [{"audit_host": node.hostname, "audit_user": ENTRY.user,
+                 "audit_count": "3", "audit_rows": [["sample_one"], ["sample_two"], ["sample_three"]]}]
+    with pytest.raises(RuntimeError, match="cluster_metadata_result_limit_exceeded"):
+        cluster.query_rows(fetch, node, "SELECT name FROM system.tables", ("name",))

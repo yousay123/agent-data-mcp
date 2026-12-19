@@ -368,6 +368,7 @@ class DataMcpService:
                     "schema_fingerprint": result.get("schema_fingerprint"),
                     "result_count": len(result.get("results", [])),
                     "difference_count": len(result.get("differences", [])),
+                    "resource_metadata_anomaly_count": len(result.get("resource_metadata_anomalies", [])),
                     **scope,
                     **self._audit_detail(audit_context),
                 },

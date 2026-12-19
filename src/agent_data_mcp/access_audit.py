@@ -1,8 +1,4 @@
-"""Fixed-template ClickHouse access inspection from one configured entry point.
-
-The inspector deliberately does not accept SQL. It uses the trusted caller's
-own identity and marks every conclusion as entry-point scoped.
-"""
+"""Fixed-template caller-bound ClickHouse access inspection."""
 
 from __future__ import annotations
 
@@ -16,6 +12,7 @@ from typing import Any
 
 from sqlglot import exp
 
+from agent_data_mcp.access_audit_cluster import AuditCluster
 from agent_data_mcp.config import Settings
 from agent_data_mcp.db.sql_parser import parse_one_sql
 from agent_data_mcp.db.query_executor import (
@@ -75,6 +72,10 @@ _SELECT_ACCESS_TYPES = frozenset({"SELECT", "ALL"})
 
 
 AuditFetch = Callable[[ClickHouseJdbcTarget, str, str, int, dict[str, str] | None], dict[str, Any]]
+ClusterContext = tuple[AuditCluster, dict[str, tuple[str, int]]]
+AccessSnapshot = dict[str, list[dict[str, Any]]]
+AuditSnapshots = dict[str, AccessSnapshot]
+SnapshotQuery = Callable[[str, tuple[str, ...]], list[dict[str, Any]]]
 
 
 class UnsupportedGrantShape(RuntimeError):
@@ -122,7 +123,7 @@ class AccessInspectionAuditor:
         return cls(settings, parse_clickhouse_jdbc_url(credential.jdbc_url), fetch)
 
     def default_role_baseline(self) -> dict[str, Any]:
-        snapshots, preflight = self._snapshots()
+        snapshots, preflight, _ = self._snapshots()
         if snapshots is None:
             return preflight
         anomalies: list[dict[str, Any]] = []
@@ -150,13 +151,12 @@ class AccessInspectionAuditor:
     def subjects_by_table(self, *, target_tables: list[str]) -> dict[str, Any]:
         """Resolve direct and inherited SELECT holders for explicit tables.
 
-        This is intentionally a fixed-template inspection of one configured
-        entry point. Every response carries an explicit single-endpoint scope.
+        The scope is either the configured cluster or the legacy entry point.
         """
         tables = sorted({_validate_table(value) for value in target_tables})
         if not tables or len(tables) > _INSPECTION_TABLE_LIMIT:
             raise ValueError("target_tables must contain 1..50 database.table names")
-        snapshots, preflight = self._snapshots()
+        snapshots, preflight, _ = self._snapshots()
         if snapshots is None:
             return _inspection_failure(preflight, "subjects_by_table", target_tables=tables)
 
@@ -198,7 +198,7 @@ class AccessInspectionAuditor:
         if len(accounts) + len(roles) > _SUBJECT_LIMIT:
             raise ValueError("target_accounts and target_roles may contain at most 100 subjects")
 
-        snapshots, preflight = self._snapshots()
+        snapshots, preflight, cluster = self._snapshots()
         if snapshots is None:
             return _inspection_failure(
                 preflight,
@@ -241,7 +241,7 @@ class AccessInspectionAuditor:
                 target_roles=roles,
             )
 
-        metadata, metadata_preflight = self._table_metadata_snapshots(resources)
+        metadata, metadata_preflight = self._table_metadata_snapshots(resources, cluster)
         if metadata is None:
             merged = dict(preflight)
             merged.update(metadata_preflight)
@@ -252,6 +252,24 @@ class AccessInspectionAuditor:
                 target_roles=roles,
             )
 
+        anomalies: list[dict[str, Any]] = []
+        if cluster:
+            anomalies = _resource_metadata_anomalies(resources, metadata)
+            visibility_errors = _metadata_visibility_errors(anomalies, snapshots, self.target.user)
+            if visibility_errors:
+                failed = dict(preflight)
+                failed.update(metadata_preflight)
+                failed.update({
+                    "status": "error",
+                    "result_class": "inconclusive",
+                    "verdict": "inconclusive",
+                    "error_code": "access_inspection_metadata_incomplete",
+                    "node_errors": visibility_errors,
+                })
+                return _inspection_failure(
+                    failed, "resources_by_subject", target_accounts=accounts, target_roles=roles,
+                )
+
         node_results: dict[str, list[dict[str, Any]]] = {}
         try:
             for node_id, snapshot in snapshots.items():
@@ -261,6 +279,8 @@ class AccessInspectionAuditor:
                     accounts,
                     roles,
                 )
+                if cluster:
+                    _mark_missing_resources(node_results[node_id], anomalies, node_id)
         except RuntimeError as exc:
             failed = dict(preflight)
             failed.update(metadata_preflight)
@@ -287,97 +307,206 @@ class AccessInspectionAuditor:
             node_results=node_results,
             max_rows=self.settings.access_audit_max_rows,
             fail_on_unclassified_resources=True,
+            resource_metadata_anomalies=anomalies if cluster else None,
             target_accounts=accounts,
             target_roles=roles,
         )
 
     def _table_metadata_snapshots(
-        self,
-        resources: list[tuple[str, str]],
+        self, resources: list[tuple[str, str]], cluster: ClusterContext | None,
     ) -> tuple[dict[str, list[dict[str, Any]]] | None, dict[str, Any]]:
-        node_id = "single_endpoint"
-        resource_set = set(resources)
-        try:
-            schema_rows = self._query(
-                self.target,
-                "SELECT database, table, name, type FROM system.columns "
-                "WHERE database = 'system' AND table = 'tables' "
-                "AND name IN ('database', 'name', 'engine', 'engine_full') "
-                "ORDER BY position",
-            )
-            names = tuple(str(row.get("name") or "") for row in schema_rows)
-            if names != _SYSTEM_TABLES_PROJECTION:
-                raise RuntimeError("unsupported_schema:system.tables_projection")
-            projection_fingerprint = _schema_fingerprint(schema_rows)
-            if resources:
-                resource_literals = ", ".join(
-                    f"({_quote_literal(database)}, {_quote_literal(table)})"
-                    for database, table in resources
+        nodes = list(cluster[0].nodes) if cluster else ["single_endpoint"]
+        metadata: dict[str, list[dict[str, Any]]] = {}
+        fingerprints: dict[str, dict[str, str]] = {}
+        errors: list[dict[str, Any]] = []
+        for node_id in nodes:
+            try:
+                metadata[node_id], fingerprints[node_id] = self._table_metadata_for_node(
+                    resources, node_id, cluster,
                 )
-                scoped_rows = self._query(
-                    self.target,
-                    "SELECT database, name, engine, engine_full FROM system.tables "
-                    f"WHERE (database, name) IN ({resource_literals}) "
-                    "ORDER BY database, name",
-                )
-            else:
-                scoped_rows = []
-            distributed_rows = (
-                self._query(
-                    self.target,
-                    "SELECT database, name, engine, engine_full FROM system.tables "
-                    "WHERE engine = 'Distributed' ORDER BY database, name",
-                )
-                if resource_set
-                else []
-            )
-            target_rows = [
-                row
-                for row in scoped_rows
-                if (
-                    str(row.get("database") or ""),
-                    str(row.get("name") or ""),
-                )
-                in resource_set
-            ]
-            relevant_distributed_rows = []
-            for row in distributed_rows:
-                source = (
-                    str(row.get("database") or ""),
-                    str(row.get("name") or ""),
-                )
-                target_table = _parse_distributed_target(str(row.get("engine_full") or ""))
-                if source in resource_set or target_table in resource_set:
-                    relevant_distributed_rows.append(row)
-            rows = list(
-                {
-                    (
-                        str(row.get("database") or ""),
-                        str(row.get("name") or ""),
-                    ): row
-                    for row in [*relevant_distributed_rows, *target_rows]
-                }.values()
-            )
-            return {node_id: rows}, {
-                "system_tables_projection": list(_SYSTEM_TABLES_PROJECTION),
-                "system_tables_schema_fingerprint": projection_fingerprint,
-                "system_tables_metadata_fingerprint": hashlib.sha256(
-                    _canonical_json(rows).encode("utf-8")
-                ).hexdigest(),
-                "system_tables_distributed_fingerprint": hashlib.sha256(
-                    _canonical_json(distributed_rows).encode("utf-8")
-                ).hexdigest(),
-            }
-        except Exception as exc:  # noqa: BLE001 - incomplete metadata invalidates proof
+                if cluster:
+                    plan, topology = cluster
+                    plan.assert_topology(self._query, topology, plan.nodes[node_id])
+            except Exception as exc:  # noqa: BLE001 - missing metadata cannot prove absence
+                errors.append({"node": node_id, "reason": _safe_reason(exc)})
+        if cluster and not errors:
+            try:
+                cluster[0].assert_topology(self._query, cluster[1])
+            except Exception as exc:  # noqa: BLE001
+                errors.append({"node": "cluster", "reason": _safe_reason(exc)})
+        if errors:
             return None, {
-                "status": "error",
-                "result_class": "inconclusive",
-                "verdict": "inconclusive",
-                "error_code": "access_inspection_metadata_incomplete",
-                "node_errors": [{"node": node_id, "reason": _safe_reason(exc)}],
+                "status": "error", "result_class": "inconclusive", "verdict": "inconclusive",
+                "error_code": "access_inspection_metadata_incomplete", "node_errors": errors,
             }
+        if len({value["system_tables_schema_fingerprint"] for value in fingerprints.values()}) != 1:
+            return None, {
+                "status": "error", "result_class": "inconclusive", "verdict": "inconclusive",
+                "error_code": "access_inspection_metadata_incomplete",
+                "node_errors": [{"node": "cluster", "reason": "cluster_schema_mismatch"}],
+            }
+        combined = dict(next(iter(fingerprints.values())))
+        if cluster:
+            for key in ("system_tables_metadata_fingerprint", "system_tables_distributed_fingerprint"):
+                material = {node: value[key] for node, value in fingerprints.items()}
+                combined[key] = hashlib.sha256(_canonical_json(material).encode()).hexdigest()
+        return metadata, {"system_tables_projection": list(_SYSTEM_TABLES_PROJECTION), **combined}
 
-    def _snapshots(
+    def _table_metadata_for_node(
+        self, resources: list[tuple[str, str]], node_id: str, cluster: ClusterContext | None,
+    ) -> tuple[list[dict[str, Any]], dict[str, str]]:
+        def query(sql: str, columns: tuple[str, ...]) -> list[dict[str, Any]]:
+            if cluster:
+                plan = cluster[0]
+                return plan.query_rows(self._query, plan.nodes[node_id], sql, columns)
+            return self._query(self.target, sql)
+
+        resource_set = set(resources)
+        schema_columns = ("database", "table", "name", "type")
+        if cluster:
+            schema_columns += ("position",)
+        schema_rows = query(
+            f"SELECT {', '.join(schema_columns)} FROM system.columns "
+            "WHERE database = 'system' AND table = 'tables' "
+            "AND name IN ('database', 'name', 'engine', 'engine_full') "
+            "ORDER BY position",
+            schema_columns,
+        )
+        if cluster:
+            schema_rows.sort(key=lambda row: int(row["position"]))
+        names = tuple(str(row.get("name") or "") for row in schema_rows)
+        if names != _SYSTEM_TABLES_PROJECTION:
+            raise RuntimeError("unsupported_schema:system.tables_projection")
+        projection_fingerprint = _schema_fingerprint(schema_rows)
+        if resources:
+            resource_literals = ", ".join(
+                f"({_quote_literal(database)}, {_quote_literal(table)})"
+                for database, table in resources
+            )
+            scoped_rows = query(
+                "SELECT database, name, engine, engine_full FROM system.tables "
+                f"WHERE (database, name) IN ({resource_literals}) "
+                "ORDER BY database, name",
+                _SYSTEM_TABLES_PROJECTION,
+            )
+        else:
+            scoped_rows = []
+        distributed_rows = (
+            query(
+                "SELECT database, name, engine, engine_full FROM system.tables "
+                "WHERE engine = 'Distributed' ORDER BY database, name",
+                _SYSTEM_TABLES_PROJECTION,
+            )
+            if resource_set
+            else []
+        )
+        if cluster:
+            _validate_cluster_table_rows(resource_set, scoped_rows, distributed_rows)
+        target_rows = [
+            row
+            for row in scoped_rows
+            if (
+                str(row.get("database") or ""),
+                str(row.get("name") or ""),
+            )
+            in resource_set
+        ]
+        relevant_distributed_rows = []
+        for row in distributed_rows:
+            source = (
+                str(row.get("database") or ""),
+                str(row.get("name") or ""),
+            )
+            target_table = _parse_distributed_target(str(row.get("engine_full") or ""))
+            if source in resource_set or target_table in resource_set:
+                relevant_distributed_rows.append(row)
+        rows = list(
+            {
+                (
+                    str(row.get("database") or ""),
+                    str(row.get("name") or ""),
+                ): row
+                for row in [*relevant_distributed_rows, *target_rows]
+            }.values()
+        )
+        return rows, {
+            "system_tables_schema_fingerprint": projection_fingerprint,
+            "system_tables_metadata_fingerprint": hashlib.sha256(_canonical_json(rows).encode()).hexdigest(),
+            "system_tables_distributed_fingerprint": hashlib.sha256(_canonical_json(distributed_rows).encode()).hexdigest(),
+        }
+
+    def _snapshots(self) -> tuple[AuditSnapshots | None, dict[str, Any], ClusterContext | None]:
+        if self.settings.access_audit_cluster_nodes.strip():
+            return self._cluster_snapshots()
+        snapshots, preflight = self._entry_snapshot()
+        return snapshots, preflight, None
+
+    def _cluster_snapshots(self) -> tuple[AuditSnapshots | None, dict[str, Any], ClusterContext | None]:
+        snapshots: AuditSnapshots = {}
+        base = {
+            "audit_id": f"access_audit_{uuid.uuid4().hex}",
+            "scope": "configured_cluster",
+            "scope_notice": "已配置集群的节点元数据视角，按本次已验证节点集合判断",
+            "cross_node_compared": False,
+            "expected_nodes": [],
+            "observed_nodes": [],
+            "ck_version": None,
+            "schema_fingerprint": None,
+            "execution_identity": "caller_bound",
+        }
+        errors: list[dict[str, Any]] = []
+        try:
+            cluster = AuditCluster.from_config(
+                self.settings.access_audit_cluster_nodes, self.target, self.settings.access_audit_max_rows,
+            )
+            base["expected_nodes"] = list(cluster.nodes)
+            topology = cluster.topology(self._query)
+        except Exception as exc:  # noqa: BLE001
+            errors.append({"node": "cluster", "reason": _safe_reason(exc)})
+        else:
+            fingerprints: dict[str, str] = {}
+            for node_id, node in cluster.nodes.items():
+                try:
+                    cluster.assert_topology(self._query, topology, node)
+
+                    def query(sql: str, columns: tuple[str, ...]) -> list[dict[str, Any]]:
+                        return cluster.query_rows(self._query, node, sql, columns)
+
+                    version_rows = query("SELECT version() AS version", ("version",))
+                    if len(version_rows) != 1 or version_rows[0].get("version") != SUPPORTED_CK_VERSION:
+                        raise RuntimeError("cluster_version_mismatch")
+                    fingerprints[node_id] = _access_schema_fingerprint(query, verify_position=True)
+                    snapshot = _access_snapshot(query)
+                    cluster.assert_topology(self._query, topology, node)
+                    snapshots[node_id] = snapshot
+                except Exception as exc:  # noqa: BLE001
+                    errors.append({"node": node_id, "reason": _safe_reason(exc)})
+            base["observed_nodes"] = sorted(snapshots)
+            if not errors and len(set(fingerprints.values())) != 1:
+                errors.append({"node": "cluster", "reason": "cluster_schema_mismatch"})
+            if not errors:
+                try:
+                    cluster.assert_topology(self._query, topology)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append({"node": "cluster", "reason": _safe_reason(exc)})
+            if not errors:
+                base.update({
+                    "cross_node_compared": len(snapshots) > 1,
+                    "ck_version": SUPPORTED_CK_VERSION,
+                    "schema_fingerprint": next(iter(fingerprints.values())),
+                })
+                return snapshots, base, (cluster, topology)
+        base.update({
+            "status": "error",
+            "result_class": "inconclusive",
+            "verdict": "inconclusive",
+            "error_code": "access_audit_incomplete",
+            "node_errors": errors,
+            "differences": [],
+        })
+        return None, base, None
+
+    def _entry_snapshot(
         self,
     ) -> tuple[dict[str, dict[str, list[dict[str, Any]]]] | None, dict[str, Any]]:
         node_id = "single_endpoint"
@@ -392,32 +521,11 @@ class AccessInspectionAuditor:
             if version != SUPPORTED_CK_VERSION:
                 raise RuntimeError(f"unsupported_version:{version}")
 
-            schema_rows = self._query(
-                self.target,
-                "SELECT database, table, name, type FROM system.columns "
-                "WHERE database = 'system' AND table IN ('users', 'grants', 'role_grants') "
-                "ORDER BY table, position",
-            )
-            _validate_schema(schema_rows)
-            fingerprint = _schema_fingerprint(schema_rows)
+            def query(sql: str, _columns: tuple[str, ...]) -> list[dict[str, Any]]:
+                return self._query(self.target, sql)
 
-            snapshots[node_id] = {
-                "system.users": self._query(
-                    self.target,
-                    "SELECT name, default_roles_all, default_roles_list, "
-                    "default_roles_except FROM system.users",
-                ),
-                "system.grants": self._query(
-                    self.target,
-                    "SELECT user_name, role_name, access_type, database, table, column, "
-                    "is_partial_revoke, grant_option FROM system.grants",
-                ),
-                "system.role_grants": self._query(
-                    self.target,
-                    "SELECT user_name, role_name, granted_role_name, granted_role_id, "
-                    "granted_role_is_default, with_admin_option FROM system.role_grants",
-                ),
-            }
+            fingerprint = _access_schema_fingerprint(query)
+            snapshots[node_id] = _access_snapshot(query)
         except Exception as exc:  # noqa: BLE001 - incomplete entry-point view invalidates proof
             errors.append({"node": node_id, "reason": _safe_reason(exc)})
 
@@ -464,6 +572,34 @@ class AccessInspectionAuditor:
         if not all(isinstance(row, dict) for row in data):
             raise TypeError("invalid_clickhouse_row")
         return data
+
+
+def _access_schema_fingerprint(query: SnapshotQuery, *, verify_position: bool = False) -> str:
+    columns = ("database", "table", "name", "type")
+    if verify_position:
+        columns += ("position",)
+    schema_rows = query(
+        f"SELECT {', '.join(columns)} FROM system.columns "
+        "WHERE database = 'system' AND table IN ('users', 'grants', 'role_grants') "
+        "ORDER BY table, position",
+        columns,
+    )
+    if verify_position:
+        schema_rows.sort(key=lambda row: (row["table"], int(row["position"])))
+    _validate_schema(schema_rows)
+    return _schema_fingerprint(schema_rows)
+
+
+def _access_snapshot(query: SnapshotQuery) -> AccessSnapshot:
+    projections = {
+        "system.users": ("name", "default_roles_all", "default_roles_list", "default_roles_except"),
+        "system.grants": SUPPORTED_SCHEMA_COLUMNS["system.grants"],
+        "system.role_grants": SUPPORTED_SCHEMA_COLUMNS["system.role_grants"],
+    }
+    return {
+        table: query(f"SELECT {', '.join(columns)} FROM {table}", columns)
+        for table, columns in projections.items()
+    }
 
 
 def _validate_account(value: str) -> str:
@@ -530,6 +666,7 @@ def _inspection_result(
     node_results: dict[str, list[dict[str, Any]]],
     max_rows: int,
     fail_on_unclassified_resources: bool = False,
+    resource_metadata_anomalies: list[dict[str, Any]] | None = None,
     **scope: Any,
 ) -> dict[str, Any]:
     normalized = {node: sorted(rows, key=_canonical_json) for node, rows in node_results.items()}
@@ -624,7 +761,7 @@ def _inspection_result(
         {
             "status": "success",
             "result_class": "success",
-            "verdict": "consistent" if consistent else "partial",
+            "verdict": "consistent" if consistent and not resource_metadata_anomalies else "partial",
             "has_column_grants": has_column_grants,
             "mode": mode,
             **scope,
@@ -633,6 +770,8 @@ def _inspection_result(
             "differences": differences,
         }
     )
+    if resource_metadata_anomalies is not None:
+        result["resource_metadata_anomalies"] = resource_metadata_anomalies
     return result
 
 
@@ -783,6 +922,101 @@ def _resources_for_subjects(
                 })
     unique = {_canonical_json(row): row for row in results}
     return list(unique.values())
+
+
+def _validate_cluster_table_rows(
+    resources: set[tuple[str, str]], scoped_rows: list[dict[str, Any]], distributed_rows: list[dict[str, Any]],
+) -> None:
+    def indexed(rows: list[dict[str, Any]]) -> dict[tuple[str, str], dict[str, Any]]:
+        result = {}
+        for row in rows:
+            if (
+                any(not isinstance(row.get(key), str) for key in _SYSTEM_TABLES_PROJECTION)
+                or not row["database"] or not row["name"] or not row["engine"]
+            ):
+                raise RuntimeError("cluster_metadata_response_invalid")
+            key = (row["database"], row["name"])
+            if key in result:
+                raise RuntimeError("cluster_metadata_response_invalid")
+            result[key] = row
+        return result
+
+    scoped, distributed = indexed(scoped_rows), indexed(distributed_rows)
+    if not set(scoped).issubset(resources) or any(row["engine"] != "Distributed" for row in distributed.values()):
+        raise RuntimeError("cluster_metadata_response_invalid")
+    # The two fixed queries must agree for the requested Distributed tables.
+    # Disagreement is a changing catalog, not proof of absence.
+    if {key: row for key, row in distributed.items() if key in resources} != {
+        key: row for key, row in scoped.items() if row["engine"] == "Distributed"
+    }:
+        raise RuntimeError("cluster_metadata_changed")
+
+
+def _resource_metadata_anomalies(
+    resources: list[tuple[str, str]], metadata: dict[str, list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    present = {
+        node: {(row.get("database"), row.get("name")) for row in rows}
+        for node, rows in metadata.items()
+    }
+    anomalies = []
+    for database, table in resources:
+        existing = sorted(node for node, tables in present.items() if (database, table) in tables)
+        missing = sorted(set(present) - set(existing))
+        if missing:
+            anomalies.append({
+                "database": database, "table": table,
+                "kind": "partial_presence" if existing else "orphan_grant",
+                "present_on": existing, "missing_on": missing,
+            })
+    return anomalies
+
+
+def _metadata_visibility_errors(
+    anomalies: list[dict[str, Any]], snapshots: dict[str, dict[str, list[dict[str, Any]]]], caller: str,
+) -> list[dict[str, Any]]:
+    # system.tables is privilege-filtered. An absent row is proof only when the
+    # caller has visible access to that resource. Use the actual caller's active
+    # grant evidence and fail closed for an ambiguous partial revoke.
+    errors = []
+    for node in sorted({node for item in anomalies for node in item["missing_on"]}):
+        try:
+            evidence = _effective_grant_evidence(snapshots[node], "account", caller)
+            active = [item for item in evidence if not item["role_path"] or item["active_by_default"] is True]
+            for item in active:
+                _validate_grant_shape(item, "account", caller)
+            for anomaly in anomalies:
+                if node not in anomaly["missing_on"]:
+                    continue
+                grants = [
+                    item["grant"] for item in active
+                    if _grant_matches_table(item["grant"], anomaly["database"], anomaly["table"])
+                ]
+                visibility = [grant for grant in grants if grant["access_type"] in {"ALL", "SHOW", "SHOW TABLES", "SELECT"}]
+                positive = any(not int(grant["is_partial_revoke"]) and grant["column"] is None for grant in visibility)
+                revoked = any(
+                    int(grant["is_partial_revoke"]) and not int(grant["grant_option"])
+                    and grant["access_type"] in {"ALL", "SHOW", "SHOW DATABASES", "SHOW TABLES", "SHOW COLUMNS", "SELECT"}
+                    for grant in grants
+                )
+                if not positive or revoked:
+                    errors.append({
+                        "node": node, "reason": "resource_visibility_unproven",
+                        "database": anomaly["database"], "table": anomaly["table"],
+                    })
+                    break
+        except (RuntimeError, TypeError, ValueError, KeyError) as exc:
+            errors.append(_inspection_node_error(node, exc))
+    return errors
+
+
+def _mark_missing_resources(rows: list[dict[str, Any]], anomalies: list[dict[str, Any]], node: str) -> None:
+    missing = {(item["database"], item["table"]): item["kind"] for item in anomalies if node in item["missing_on"]}
+    for row in rows:
+        if row.get("record_type") == "grant" and row.get("resource_kind") == "unclassified":
+            kind = missing.get((row.get("database"), row.get("table")))
+            if kind:
+                row["resource_kind"] = "orphan" if kind == "orphan_grant" else "missing_on_node"
 
 
 def _role_membership_records(
@@ -1066,4 +1300,9 @@ def _safe_reason(exc: Exception) -> str:
         return "distributed_mapping_unresolved"
     if "invalid_metadata_identifier" in lowered:
         return "invalid_metadata_identifier"
+    if text in {"invalid_cluster_config", "cluster_identity_mismatch", "cluster_node_mismatch",
+                "cluster_topology_mismatch", "cluster_topology_invalid", "cluster_metadata_response_invalid",
+                "cluster_metadata_result_limit_exceeded", "cluster_version_mismatch", "cluster_schema_mismatch",
+                "cluster_metadata_changed"}:
+        return text
     return exc.__class__.__name__
