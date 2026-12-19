@@ -34,6 +34,53 @@
             },
             "engine_error_code": {
               "type": "integer"
+            },
+            "sql_identifiers": {
+              "type": "string[]",
+              "pattern": "[A-Za-z_][A-Za-z0-9_]{0,127}(?:\\.[A-Za-z_][A-Za-z0-9_]{0,127})?",
+              "maxItems": 3,
+              "maxItemLength": 257,
+              "boundToRequestArgument": "sql",
+              "issueCodes": [
+                "sql_error"
+              ],
+              "when": {
+                "field": "engine_error_name",
+                "values": [
+                  "UNKNOWN_IDENTIFIER",
+                  "UNKNOWN_FUNCTION",
+                  "UNKNOWN_AGGREGATE_FUNCTION",
+                  "UNKNOWN_TABLE",
+                  "UNKNOWN_DATABASE",
+                  "NO_SUCH_COLUMN_IN_TABLE",
+                  "MISSING_COLUMNS",
+                  "AMBIGUOUS_COLUMN_NAME"
+                ]
+              },
+              "tokenRules": {
+                "quotedNames": [
+                  "\"",
+                  "`"
+                ],
+                "literalQuotes": [
+                  "'"
+                ],
+                "lineComments": [
+                  "--",
+                  "#"
+                ],
+                "blockComments": [
+                  {
+                    "start": "/*",
+                    "end": "*/",
+                    "nested": true
+                  },
+                  {
+                    "start": "$$",
+                    "end": "$$"
+                  }
+                ]
+              }
             }
           }
         }

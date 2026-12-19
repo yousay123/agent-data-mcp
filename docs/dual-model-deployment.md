@@ -79,6 +79,7 @@ Python 服务的基础依赖由 `pyproject.toml` 安装：cryptography、fastapi
 | `TCHOUSE_C_JDBC_BASE_URL` / `TCHOUSE_D_JDBC_URL` | 本机数据源/账号解析连接入口，不复制别人的真实地址 |
 | `TCHOUSE_D_USERNAME` / `TCHOUSE_D_PASSWORD` / `TCHOUSE_D_CREDENTIAL_SQL` | 使用 tchouse_d 账号解析时配置；SQL 以 union_id 为参数，返回规定的账号/密码别名 |
 | `METADATA_PROVIDER` / `DATA_MCP_METADATA_SNAPSHOT_TABLE` | 使用实际元数据提供方式和签名快照来源表 |
+| `DATA_MCP_ACCESS_AUDIT_CLUSTER_NODES` | 可选的机器级私有完整节点清单，启用前须逐台机器核验所有节点连通性，见下方权限元数据章节 |
 | `DATA_MCP_RESULT_BINDING_HMAC_KEY` | 至少 32 字符的部署本地高熵密钥；不得跨机器随意复制或运行中更换 |
 | `DATA_MCP_NUMERIC_VERIFICATION_TEST_APP_ID` | 可选，启用数字来源核对及本机诊断归档的机器人应用 ID 名单。可填单个，也可用英文逗号分隔多个，如 `cli_examplea,cli_exampleb`。忽略每项两端空白，每项均须匹配 `^cli_[a-z0-9]+$`。未配置、空项或任一非法项都会关闭整份名单。仅对宿主确认且 app ID 精确在名单内的受保护结果生效 |
 | `DATA_MCP_RESULT_MODEL_ENDPOINT` | 内网模型的完整 Chat Completions endpoint，供分块与 Claude 正常推理调用；Codex 正常执行还访问同源 `/v1/responses`。不是外层主模型地址 |
@@ -146,15 +147,28 @@ Claude 进程仅持有一次任务的本地网关令牌，真实模型凭据保�
 完成机器级 env 和目标 Bot 配置后，在已构建的插件源码目录运行：
 
 ```sh
-botmux plugin install .
+npm run pack:compat -- <PRIVATE_PACKAGE_DIR>
+botmux plugin install "file:<ABSOLUTE_COMPAT_ARCHIVE>"
 botmux plugin enable data-mcp --bot <BOT_NAME_OR_INDEX>
 ```
+
+兼容归档使用当前源码构建，保留原插件标识及旧安装名称，具体文件名以打包输出为准。全新安装也可从已构建目录使用 `botmux plugin install .`。
 
 模式默认仍为 single；要双模型必须显式配 dual。双模型失败不会自动转单模型。回退由维护方配置 single，并核对其结果可见性政策；已经见过业务数据的旧上下文不能因切换配置被“清除”。其它 Bot 的模式不随本条配置变化。
 
 受保护宿主需同时满足显式 sandbox、凭据隐藏、managed Lark binding，以及实际 Gateway 的 `result_delivery_receipt_only_v1` 能力。配置文件写对不等于运行已生效。更新后在空闲窗口冷恢复目标会话/插件进程，确认旧进程已退出，再接业务；不要为了本任务直接重启所有 daemon。若安装方式只能影响共享宿主，先明确其它 Bot 的加载范围。
 
 入口拒绝时，投递和状态工具可以返回 `failed` 及固定错误码。例如 `protected_result_host_required` 表明当前会话缺少宿主受保护投递能力，这次调用未开始取数。插件会在本机记录拒绝阶段和固定码。正常交付和下游状态仍由受保护宿主管理，不能依据 `submitted` 或 `unknown` 自动重发。
+
+### 可选：迁移至宿主通用声明
+
+确认目标宿主含 Botmux #5563、#5620 后，从插件构建产物读取
+`dist/mcp/protected-result-tools.example.json`。管理员审核完整工具声明后，将其合并到
+目标 Bot 的 `protectedResultTools`，只在确认灰度切换时为其中 `data-mcp` 对象设置
+`replaceHostDefaults: true`。未显式切换的宿主继续使用兼容投影。先以新话题验收成功计划、
+请求绑定的失败诊断、受控投递、状态、未知工具拒绝以及历史回读遮蔽，参考
+[受保护校验失败诊断](protected-validation-failures.md)。所有部署切换验收后才能移除宿主兼容默认；
+旧索引兼容回读规则须保留到历史记录不再需要读取。配置变更和生产切换应在批准的维护窗口执行。
 
 既有话题保留创建时的 `protectedResults`，插件重新启动可能已读取新的双模型设置。切换前盘点未结束且没有受保护投递能力的旧话题，通知用户在新话题发起查询。用新话题完成同一真人账号的查询和受控投递冒烟后再扩大范围。普通冷恢复保留既有话题的安全配置。
 
@@ -165,10 +179,18 @@ botmux plugin enable data-mcp --bot <BOT_NAME_OR_INDEX>
 - 两类直返使用提问人本人的数仓账号，结果限于账号、角色、授权关系及表存在性等权限元数据。业务表行仍由内网加工和受控投递；权限元数据仍按原有访问权限使用。单模型继续走既有查询入口。
 - 表权限审计按 `permission_class` 区分 `full_table`（整表可查）、`partial_columns`（仅部分列）和 `revoked`（现有授权证据下已回收或不可达）。`granted_columns` 给出显式可查列。`excluded_columns` 给出广域授权的撤回列，该类结果表示除列清单外可查。整表授权与列授权同时存在时，结果仍可为 `full_table`，并带 `has_column_grants`。反查主体时，`effective_table_access` 汇总已明确记录的表，原 `grant` 条目仍保留原授权来源和范围。
 - `has_access` 保持整表访问的含义。审计只证明返回范围内各节点所见的 SELECT 授权闭包，角色是否默认启用仍要查 `active_by_default`。实际行级访问、未枚举的库级资源和跨节点一致性须按返回的审计范围判断。未知授权结构给出 `inconclusive`，并附 `audit_id` 与结构化节点错误。
+- 升级前在每一台目标数据服务机器分别检查全部节点的实际 HTTP 端口连通性。以两个节点均使用 8123 为例，在该机器的私有终端执行，两个值均由管理员从部署清单填写：
+
+  ```sh
+  nc -z -w 3 <NODE_ONE_HOST> 8123
+  nc -z -w 3 <NODE_TWO_HOST> 8123
+  ```
+
+  两条命令都成功才进入完整节点配置与身份拓扑验收。任一节点不可达时保持该机器的 `DATA_MCP_ACCESS_AUDIT_CLUSTER_NODES` 为空，先排查网络并复测，不写入残缺节点清单。逐台记录是否可达及是否启用；实际地址和节点名只存放在本机私有配置或受控运维记录。TCP 成功只说明端口连通，仍需验证实际 HTTP(S) 入口、拓扑和可信调用人的授权视角。
 - `DATA_MCP_ACCESS_AUDIT_CLUSTER_NODES` 为空时保留 `single_endpoint`（入口节点视角）；本配置启用后才允许 `configured_cluster` 结论。由数据服务管理员在私有环境配置完整节点清单，不接受工具参数传入。配置样例（纯合成）：
 
   ```json
-  {"cluster":"sample_cluster","nodes":[{"shard":1,"replica":1,"hostname":"sample-one","endpoint":"https://first.example.invalid:8443/"},{"shard":1,"replica":2,"hostname":"sample-two","endpoint":"https://second.example.invalid:8443/"}]}
+  {"cluster":"sample_cluster","nodes":[{"shard":1,"replica":1,"hostname":"sample-one","endpoint":"http://first.example.invalid:8123/"},{"shard":1,"replica":2,"hostname":"sample-two","endpoint":"http://second.example.invalid:8123/"}]}
   ```
 
   `shard`、`replica` 必须与 `system.clusters` 中的完整集群记录对应，`hostname` 是实际 `hostName()` 返回值，`endpoint` 是节点专属 HTTP(S) 入口。不得配置负载均衡地址、账号或密码；逐节点复用可信调用人的凭证。节点集合最多 64 个。入口及各节点的拓扑、实际主机身份、调用账号、版本与系统表结构均须核验。每次元数据读取也校验主机和账号，包括空结果。任何节点不可达、配置不全、身份不符、结构异常或结果超限均为 `inconclusive`。
@@ -184,7 +206,7 @@ botmux plugin enable data-mcp --bot <BOT_NAME_OR_INDEX>
 
   主体反查的节点记录并集语义保持不变，表持有者查询继续从 `results` 读取。元数据异常但授权记录仍一致时，仍可精简重复记录，`verdict=partial` 和异常清单保留。
 - 权限审计 MCP 回传使用 8 MiB UTF-8 完整 JSON-RPC 帧上限，为宿主 10 MiB stdio 读取缓冲区保留余量。HTTP/Unix socket 审计响应也设同等字节上限。超限返回 `access_inspection_result_limit_exceeded`，带服务端有效 `audit_id`（有记录时），保留连接供缩小目标范围后继续调用。新服务通过固定审计编号响应头让插件即使提前停止读取也能关联审计记录。服务与插件应配套升级，回滚时配套恢复原版本。
-- 新查询工具需同步更新 Data MCP 服务、插件和宿主 Gateway。宿主未登记该工具时默认拒绝，需由宿主维护方审查并应用 [权限元数据工具补丁](patches/botmux-ck-permission-metadata.patch)，先执行 `git apply --check` 并测试，再在 TEST 加载。该补丁只登记一个元数据工具，普通查询与交付工具类别保留原策略。
+- 新查询工具需同步更新服务、插件和管理员审核的宿主声明。通用对象式声明下，未登记工具默认拒绝。仍使用旧版宿主的部署应核对现有兼容目录；缺少权限元数据工具时由宿主维护方审查 [权限元数据工具补丁](patches/botmux-ck-permission-metadata.patch)，先执行 `git apply --check` 并测试，再加载。
 
 ## 7. 可选：机器人创建多维表格后转交
 

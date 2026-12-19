@@ -187,7 +187,10 @@ When the user describes a metric, topic, or business object instead of a table:
 5. Call `validate_sql_for_user` first.
    Known validation failures retain fixed safe guidance and allowlisted
    `failure_stage`, `probe_query_id`, `http_status`, `ck_error_code`,
-   `ck_error_name`, `elapsed_ms` and `retryable` diagnostics, including in receipt-only mode.
+   `ck_error_name`, `elapsed_ms` and `retryable` diagnostics when the active protocol exposes them.
+   Receipt-only hosts may expose the generic `engine_error_name` and `engine_error_code`
+   equivalents, with bounded `sql_identifiers` for request-bound analysis errors. Use only
+   the fields actually returned by the current host.
    A type error such as `NO_COMMON_TYPE` requires correcting SQL; do not retry
    unchanged SQL. `datasource_error` is an unclassified HTTP failure, not proof
    of an outage. Use the probe ID for controlled log correlation; do not request

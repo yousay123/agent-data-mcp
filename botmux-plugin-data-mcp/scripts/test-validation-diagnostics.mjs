@@ -178,14 +178,34 @@ const genericReceipt = (body, caller = genericCaller) => JSON.parse(receiptOnlyT
 const generic = genericReceipt(capabilityInput);
 assert.deepEqual(generic, {
   status:'validation_error',issue_codes:['sql_error'],engine_error_name:'UNKNOWN_IDENTIFIER',
-  engine_error_code:47,retryable:false,masked_message:projection.issueSummaries.sql_error,
+  engine_error_code:47,sql_identifiers:safeIdentifiers,retryable:false,masked_message:projection.issueSummaries.sql_error,
 });
 for (const [name, field] of Object.entries(projection.diagnosticFields)) {
   const value = generic[name];
   assert(value !== undefined);
   if (field.type === 'string')assert(new RegExp('^(?:' + field.pattern + ')$').test(value));
   if (field.type === 'integer')assert(Number.isSafeInteger(value));
+  if (field.type === 'string[]') {
+    assert(Array.isArray(value) && value.length <= field.maxItems);
+    assert(value.every(item => item.length <= field.maxItemLength
+      && new RegExp('^(?:' + field.pattern + ')$').test(item)));
+    assert(field.when.values.includes(generic[field.when.field]));
+    assert(generic.issue_codes.every(code => field.issueCodes.includes(code)));
+  }
 }
+// A trusted generic caller retains validated names through both service and final egress.
+for (const body of [capabilityInput, {status:'validation_error', issues:[{code:'sql_error',...capabilityInput}]}]) {
+  const intermediate = validationFailureReceipt(body, genericCaller);
+  assert.deepEqual(intermediate, supported);
+  assert.deepEqual(genericReceipt(intermediate), generic);
+}
+assert.deepEqual(genericReceipt({...capabilityInput,sql_identifiers:[longestQualified]}).sql_identifiers,[longestQualified]);
+for (const patch of [
+  {sql_identifiers:['invalid-name']}, {sql_identifiers:['a','b','c','d']},
+  {ck_error_name:'MEMORY_LIMIT_EXCEEDED'}, {issue_codes:['permission_denied']},
+  {issue_codes:['sql_error','datasource_error']},
+]) assert(!Object.hasOwn(genericReceipt({...capabilityInput,...patch}),'sql_identifiers'));
+assert.equal(genericReceipt(capabilityInput,{...genericCaller,source:'legacy_env'}).sql_identifiers,undefined);
 assert.deepEqual(genericReceipt({ ...capabilityInput, unexpected:marker }), {status:'validation_error'});
 assert.deepEqual(genericReceipt(capabilityInput,{...genericCaller,hostCapabilities:[
   ...genericCaller.hostCapabilities,'validation_sql_identifiers_v1',
