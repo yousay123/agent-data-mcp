@@ -229,3 +229,49 @@ const invalidFailedAudit = resourceAudit({ ...failedClusterAudit, node_errors: [
 assert.equal(invalidFailedAudit.status, 'error');
 assert(!Object.hasOwn(invalidFailedAudit, 'node_errors'));
 assert(!JSON.stringify(invalidFailedAudit).includes('private-host'));
+
+// Compacted node records must cover the full expected cluster and match their
+// ordered content fingerprints. Keep legacy full-node payloads compatible.
+const { createHash } = await import('node:crypto');
+const orderedRecord = Object.fromEntries(Object.keys(clusterGrant).sort().map(key => [key, clusterGrant[key]]));
+const fingerprint = createHash('sha256').update(JSON.stringify([orderedRecord])).digest('hex');
+const compactAudit = { ...clusterAudit, results: [], results_omitted: 'see_node_results', node_results: { [clusterNodes[0]]: [clusterGrant] },
+  identical_nodes: clusterNodes, node_fingerprints: Object.fromEntries(clusterNodes.map(node => [node, fingerprint])) };
+assert.deepEqual(resourceAudit(compactAudit), compactAudit);
+for (const invalid of [
+  { ...compactAudit, identical_nodes: [clusterNodes[0]] },
+  { ...compactAudit, identical_nodes: [clusterNodes[0], clusterNodes[0]] },
+  { ...compactAudit, identical_nodes: [clusterNodes[0], 'private-host'] },
+  { ...compactAudit, node_fingerprints: { [clusterNodes[0]]: fingerprint } },
+  { ...compactAudit, node_fingerprints: { [clusterNodes[0]]: fingerprint, [clusterNodes[1]]: 'a'.repeat(64) } },
+  { ...compactAudit, node_fingerprints: Object.fromEntries(clusterNodes.map(node => [node, 'a'.repeat(64)])) },
+  { ...compactAudit, node_fingerprints: { ...compactAudit.node_fingerprints, 'private-host': fingerprint } },
+  { ...compactAudit, node_results: { [clusterNodes[0]]: [clusterGrant], [clusterNodes[1]]: [clusterGrant] } },
+  { ...compactAudit, results: [clusterGrant] },
+  { ...compactAudit, results_omitted: undefined },
+  { ...compactAudit, results_omitted: 'see_results' },
+  { ...compactAudit, node_results_omitted: 'see_results' },
+  { ...compactAudit, differences: [{ item: clusterGrant, present_on: [clusterNodes[0]], missing_on: [clusterNodes[1]] }] },
+  { ...compactAudit, scope: 'single_endpoint' },
+]) {
+  assert.deepEqual(resourceAudit(invalid), { status: 'error', error_code: 'access_audit_receipt_invalid', message: 'Data request failed' });
+}
+const holderRecord = { target_table: 'sample_db.sample_table', subject_type: 'role', subject_name: 'sample_role', permission_class: 'full_table', has_access: true };
+const orderedHolder = Object.fromEntries(Object.keys(holderRecord).sort().map(key => [key, holderRecord[key]]));
+const holderFingerprint = createHash('sha256').update(JSON.stringify([orderedHolder])).digest('hex');
+const holders = { ...compactAudit, results: [holderRecord], node_results: { [clusterNodes[0]]: [] },
+  results_omitted: undefined, node_results_omitted: 'see_results', resource_metadata_anomalies: undefined,
+  verdict: 'consistent', node_fingerprints: Object.fromEntries(clusterNodes.map(node => [node, holderFingerprint])) };
+const holderPublic = body => publicBody('inspect_ck_subjects_by_table', body);
+assert.deepEqual(holderPublic(holders), JSON.parse(JSON.stringify(holders)));
+for (const invalid of [
+  { ...holders, node_results_omitted: undefined },
+  { ...holders, node_results: { [clusterNodes[0]]: [holderRecord] } },
+  { ...holders, results: [] },
+  { ...holders, results_omitted: 'see_node_results' },
+  { ...holders, node_fingerprints: compactAudit.node_fingerprints },
+]) assert.equal(holderPublic(invalid).error_code, 'access_audit_receipt_invalid');
+const { accessAuditLimitReceipt } = await import('../src/mcp/access-audit-response.js');
+const boundedReceipt = accessAuditLimitReceipt(clusterAudit.audit_id);
+assert.deepEqual(resourceAudit({ ...boundedReceipt, rows: ['PRIVATE_ROW'] }), boundedReceipt);
+assert.deepEqual(resourceAudit({ ...boundedReceipt, audit_id: 'PRIVATE_ID' }), accessAuditLimitReceipt());

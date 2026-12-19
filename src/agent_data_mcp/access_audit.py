@@ -669,7 +669,24 @@ def _inspection_result(
     resource_metadata_anomalies: list[dict[str, Any]] | None = None,
     **scope: Any,
 ) -> dict[str, Any]:
-    normalized = {node: sorted(rows, key=_canonical_json) for node, rows in node_results.items()}
+    cluster = preflight.get("scope") == "configured_cluster"
+    # Preserve nested array order (notably inherited role paths) when claiming
+    # byte-equivalent node records. Only row ordering is immaterial.
+    record_key = _ordered_record_json if cluster else _canonical_json
+    normalized = {node: sorted(rows, key=record_key) for node, rows in node_results.items()}
+    if cluster:
+        expected = preflight.get("expected_nodes", [])
+        observed = preflight.get("observed_nodes", [])
+        if (
+            not normalized or set(expected) != set(observed) or set(expected) != set(normalized)
+            or len(expected) != len(observed) or len(expected) != len(normalized)
+        ):
+            return {
+                **preflight, "status": "error", "result_class": "inconclusive", "verdict": "inconclusive",
+                "error_code": "access_audit_incomplete", "mode": mode, **scope,
+                "results": [], "node_results": {}, "differences": [],
+                "node_errors": [{"node": "cluster", "reason": "cluster_topology_mismatch"}],
+            }
     overflow_nodes = sorted(node for node, rows in normalized.items() if len(rows) > max_rows)
     if overflow_nodes:
         result = dict(preflight)
@@ -733,14 +750,14 @@ def _inspection_result(
     has_column_grants = any(
         row.get("has_column_grants") is True for rows in normalized.values() for row in rows
     )
-    encoded_by_node = {node: _canonical_json(rows) for node, rows in normalized.items()}
+    encoded_by_node = {node: record_key(rows) for node, rows in normalized.items()}
     consistent = len(set(encoded_by_node.values())) == 1
     differences: list[dict[str, Any]] = []
     if not consistent:
         by_row: dict[str, tuple[dict[str, Any], set[str]]] = {}
         for node, rows in normalized.items():
             for row in rows:
-                encoded = _canonical_json(row)
+                encoded = record_key(row)
                 if encoded not in by_row:
                     by_row[encoded] = (row, set())
                 by_row[encoded][1].add(node)
@@ -754,7 +771,7 @@ def _inspection_result(
             for row, present_on in by_row.values()
             if present_on != all_nodes
         ]
-        differences.sort(key=_canonical_json)
+        differences.sort(key=record_key)
 
     result = dict(preflight)
     result.update(
@@ -770,6 +787,22 @@ def _inspection_result(
             "differences": differences,
         }
     )
+    if cluster and consistent:
+        representative = min(normalized)
+        # Access-holder lookups consume results; inventory consumers read the
+        # union of node_results. Keep the one authoritative copy for each tool.
+        if mode == "subjects_by_table":
+            result["node_results"] = {representative: []}
+            result["node_results_omitted"] = "see_results"
+        elif mode == "resources_by_subject":
+            result["node_results"] = {representative: normalized[representative]}
+            result["results"] = []
+            result["results_omitted"] = "see_node_results"
+        result["identical_nodes"] = sorted(normalized)
+        result["node_fingerprints"] = {
+            node: hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+            for node, encoded in sorted(encoded_by_node.items())
+        }
     if resource_metadata_anomalies is not None:
         result["resource_metadata_anomalies"] = resource_metadata_anomalies
     return result
@@ -1279,6 +1312,10 @@ def _quote_literal(value: str) -> str:
     if not _IDENTIFIER.fullmatch(value):
         raise RuntimeError("invalid_metadata_identifier")
     return f"'{value}'"
+
+
+def _ordered_record_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 def _canonical_json(value: Any) -> str:

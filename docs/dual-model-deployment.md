@@ -173,6 +173,17 @@ botmux plugin enable data-mcp --bot <BOT_NAME_OR_INDEX>
 
   `shard`、`replica` 必须与 `system.clusters` 中的完整集群记录对应，`hostname` 是实际 `hostName()` 返回值，`endpoint` 是节点专属 HTTP(S) 入口。不得配置负载均衡地址、账号或密码；逐节点复用可信调用人的凭证。节点集合最多 64 个。入口及各节点的拓扑、实际主机身份、调用账号、版本与系统表结构均须核验。每次元数据读取也校验主机和账号，包括空结果。任何节点不可达、配置不全、身份不符、结构异常或结果超限均为 `inconclusive`。
 - 主体反查在完整集群证据下额外返回 `resource_metadata_anomalies`。`orphan_grant` 表示所有已验证节点均无该显式 ACL 记录对应的表；`partial_presence` 表示部分节点有表，`present_on`/`missing_on` 为分片和副本序号组成的节点标签。记录含正向授权与回收记录，实际权限类别仍以原始授权证据为准。存在异常时结论为 `partial`，不会把缺表节点当成有实际表访问能力。调用人必须具备相应表的元数据可见权限，否则空结果无法证明表不存在，返回 `resource_visibility_unproven`。核对是一次有界只读检查，不会修改权限或表，不提供自动缩权操作。
+- 全节点记录完全一致时仅传一份明细，`identical_nodes` 包含全部验证节点标签，`node_fingerprints` 是各节点排序记录的 SHA-256。调用方通过下表选择明细位置。省略标记表示重复明细的传输位置，不能视为无授权。节点差异时不压缩，各节点完整明细和差异照常返回。
+
+  | 工具与形态 | results | node_results |
+  | --- | --- | --- |
+  | 主体反查，集群节点一致 | 空数组，`results_omitted=see_node_results` | 一个代表节点的完整记录 |
+  | 表持有者查询，集群节点一致 | 完整记录 | 一个代表节点标签及空数组，`node_results_omitted=see_results` |
+  | 集群节点存在差异 | 空数组 | 每个节点完整记录 |
+  | 单入口模式 | 原有明细 | 原有单入口明细 |
+
+  主体反查的节点记录并集语义保持不变，表持有者查询继续从 `results` 读取。元数据异常但授权记录仍一致时，仍可精简重复记录，`verdict=partial` 和异常清单保留。
+- 权限审计 MCP 回传使用 8 MiB UTF-8 完整 JSON-RPC 帧上限，为宿主 10 MiB stdio 读取缓冲区保留余量。HTTP/Unix socket 审计响应也设同等字节上限。超限返回 `access_inspection_result_limit_exceeded`，带服务端有效 `audit_id`（有记录时），保留连接供缩小目标范围后继续调用。新服务通过固定审计编号响应头让插件即使提前停止读取也能关联审计记录。服务与插件应配套升级，回滚时配套恢复原版本。
 - 新查询工具需同步更新 Data MCP 服务、插件和宿主 Gateway。宿主未登记该工具时默认拒绝，需由宿主维护方审查并应用 [权限元数据工具补丁](patches/botmux-ck-permission-metadata.patch)，先执行 `git apply --check` 并测试，再在 TEST 加载。该补丁只登记一个元数据工具，普通查询与交付工具类别保留原策略。
 
 ## 7. 可选：机器人创建多维表格后转交

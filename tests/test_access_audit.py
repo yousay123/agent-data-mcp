@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 from copy import deepcopy
 from dataclasses import replace
@@ -1335,10 +1336,15 @@ def test_complete_cluster_normal_grants_and_cross_node_grant_difference():
     cluster = SyntheticCluster()
     result = cluster.resources()
     assert result["verdict"] == "consistent" and result["resource_metadata_anomalies"] == []
+    assert list(result["node_results"]) == [NODE_IDS[0]]
+    assert result["results"] == [] and result["results_omitted"] == "see_node_results"
+    assert result["identical_nodes"] == NODE_IDS
     cluster.snapshots[NODE_IDS[1]]["grants"] = [row for row in cluster.snapshots[NODE_IDS[1]]["grants"] if row.get("role_name") != "role_reader"]
     result = cluster.resources()
     assert result["verdict"] == "partial" and result["differences"]
     assert result["resource_metadata_anomalies"] == []
+    assert list(result["node_results"]) == NODE_IDS
+    assert "identical_nodes" not in result and "node_fingerprints" not in result
 
 
 def test_orphan_only_remains_visible_even_with_identical_grants():
@@ -1348,7 +1354,9 @@ def test_orphan_only_remains_visible_even_with_identical_grants():
     result = cluster.resources()
     assert result["status"] == "success" and result["verdict"] == "partial"
     assert result["differences"] == []
-    assert any(row.get("resource_kind") == "orphan" for row in result["results"])
+    assert result["identical_nodes"] == NODE_IDS and result["results"] == []
+    assert result["results_omitted"] == "see_node_results"
+    assert any(row.get("resource_kind") == "orphan" for row in result["node_results"][NODE_IDS[0]])
 
 
 @pytest.mark.parametrize("fault,reason", [
@@ -1538,3 +1546,87 @@ def test_table_metadata_schema_fingerprints_must_match_across_nodes():
     assert result["error_code"] == "access_inspection_metadata_incomplete"
     assert result["results"] == [] and "resource_metadata_anomalies" not in result
     assert result["node_errors"] == [{"node": "cluster", "reason": "cluster_schema_mismatch"}]
+
+
+def _cluster_result_scope():
+    return {"scope": "configured_cluster", "expected_nodes": NODE_IDS, "observed_nodes": NODE_IDS}
+
+
+def test_identical_cluster_rows_are_compacted_without_changing_record_union():
+    # Independent scale fixture: a power-of-two set of fabricated permissions.
+    rows = [
+        {"record_type": "grant", "subject_type": "role", "subject_name": "sample_role",
+         "database": "sample_db", "table": f"sample_table_{i}", "access_type": "SELECT",
+         "source_subject_type": "role", "source_subject_name": "sample_role",
+         "role_path": [f"sample_role_{i}_{j}_{'x' * 32}" for j in range(6)],
+         "resource_kind": "independent", "is_partial_revoke": 0, "grant_option": 0,
+         "has_column_grants": i % 4 != 0, **({"column": f"sample_field_{i}"} if i % 4 != 0 else {})}
+        for i in range(3 * 2 ** 11)
+    ]
+    full = {NODE_IDS[1]: list(reversed(rows)), NODE_IDS[0]: rows}
+    result = _inspection_result(_cluster_result_scope(), mode="resources_by_subject", node_results=full, max_rows=100_000)
+    assert result["status"] == "success" and result["verdict"] == "consistent"
+    assert result["results"] == [] and result["results_omitted"] == "see_node_results"
+    assert len(result["node_results"][NODE_IDS[0]]) == len(rows)
+    assert result["identical_nodes"] == NODE_IDS
+    assert list(result["node_results"]) == [NODE_IDS[0]]
+    assert result["differences"] == []
+    def ordered(value):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    # Consumers taking the union of node_results records see the same records.
+    assert {ordered(row) for records in full.values() for row in records} == {
+        ordered(row) for records in result["node_results"].values() for row in records
+    }
+    for node, records in full.items():
+        assert result["node_fingerprints"][node] == hashlib.sha256(ordered(sorted(records, key=ordered)).encode()).hexdigest()
+    old_shape = {**result, "results": rows, "node_results": full}
+    old_shape.pop("identical_nodes"); old_shape.pop("node_fingerprints"); old_shape.pop("results_omitted")
+    assert len(ordered(result).encode()) < len(ordered(old_shape).encode()) * 0.40
+
+
+def test_cluster_role_path_order_difference_is_not_compacted():
+    row = {"record_type": "grant", "subject_type": "role", "subject_name": "sample_role",
+           "role_path": ["sample_first", "sample_second"]}
+    rows = {NODE_IDS[0]: [row], NODE_IDS[1]: [{**row, "role_path": list(reversed(row["role_path"]))}]}
+    result = _inspection_result(_cluster_result_scope(), mode="resources_by_subject", node_results=rows, max_rows=100)
+    assert result["verdict"] == "partial"
+    assert result["node_results"] == rows and result["results"] == []
+    assert len(result["differences"]) == 2
+    assert "identical_nodes" not in result and "node_fingerprints" not in result
+
+
+def test_incomplete_cluster_cannot_claim_identical_records():
+    result = _inspection_result(_cluster_result_scope(), mode="resources_by_subject",
+                                node_results={NODE_IDS[0]: []}, max_rows=100)
+    assert result["verdict"] == "inconclusive" and result["results"] == []
+    assert result["node_errors"] == [{"node": "cluster", "reason": "cluster_topology_mismatch"}]
+    assert "identical_nodes" not in result and "node_fingerprints" not in result
+
+
+def test_cluster_holders_keep_results_and_omit_duplicate_node_records():
+    result = SyntheticCluster().auditor().subjects_by_table(target_tables=["demo.orders"])
+    assert result["status"] == "success" and result["verdict"] == "consistent"
+    assert result["identical_nodes"] == NODE_IDS
+    assert result["node_results"] == {NODE_IDS[0]: []}
+    assert result["node_results_omitted"] == "see_results" and "results_omitted" not in result
+    assert any(row["subject_name"] == "reader" for row in result["results"])
+    fingerprint = hashlib.sha256(json.dumps(result["results"], ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    assert result["node_fingerprints"] == dict.fromkeys(NODE_IDS, fingerprint)
+
+
+def test_compacted_resource_audit_preserves_record_count_in_audit_log(monkeypatch):
+    events = []
+    monkeypatch.setattr(service_module.audit_logger, "emit", events.append)
+    compact = SyntheticCluster().resources()
+    expected_count = len(next(iter(compact["node_results"].values())))
+    assert expected_count and compact["results"] == []
+    monkeypatch.setattr(_StubAuditor, "resources_by_subject", lambda self, **kwargs: compact)
+    service = _service_with_auditor()
+    result = service.inspect_ck_resources_by_subject(
+        request_user_union_id="on_user", request_user_open_id="ou_user", request_lark_app_id="cli_app_allowed",
+        target_accounts=["reader"], target_roles=[], audit_context={"sender_type": "user", "turn_id": "sample_turn"},
+    )
+    assert result == compact
+    event = next(event for event in events if event.event_type == "ck_access_resources_by_subject")
+    assert event.detail["result_count"] == expected_count
+    assert event.detail["node_result_count"] == expected_count

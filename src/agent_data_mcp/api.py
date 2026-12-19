@@ -1,12 +1,13 @@
 import hmac
 import os
+import re
 import socket
 import stat
 from pathlib import Path
 from typing import Any, Literal
 
 import uvicorn
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 
 from agent_data_mcp import __version__
@@ -317,22 +318,32 @@ def agent_search_dlc_tables(request: DlcTableSearchRequest) -> dict[str, Any]:
     )
 
 
+def _audit_http_result(result: dict[str, Any], response: Response) -> dict[str, Any]:
+    # The bounded plugin reader can discard an oversized body without losing
+    # the opaque audit reference. Never put caller data or arbitrary values here.
+    audit_id = result.get("audit_id")
+    if isinstance(audit_id, str) and re.fullmatch(r"access_audit_[a-f0-9]{32}", audit_id):
+        response.headers["X-Data-MCP-Audit-Id"] = audit_id
+    return result
+
+
 @app.post("/agent/inspect-ck-subjects-by-table", dependencies=[Depends(require_internal_http_auth)])
-def agent_inspect_ck_subjects_by_table(request: SubjectsByTableRequest) -> dict[str, Any]:
-    return service.inspect_ck_subjects_by_table(
+def agent_inspect_ck_subjects_by_table(request: SubjectsByTableRequest, response: Response) -> dict[str, Any]:
+    result = service.inspect_ck_subjects_by_table(
         request.request_user_union_id,
         request.request_user_open_id,
         request.request_lark_app_id,
         request.target_tables,
         audit_context=request.audit_context(),
     )
+    return _audit_http_result(result, response)
 
 
 @app.post(
     "/agent/inspect-ck-resources-by-subject", dependencies=[Depends(require_internal_http_auth)]
 )
-def agent_inspect_ck_resources_by_subject(request: ResourcesBySubjectRequest) -> dict[str, Any]:
-    return service.inspect_ck_resources_by_subject(
+def agent_inspect_ck_resources_by_subject(request: ResourcesBySubjectRequest, response: Response) -> dict[str, Any]:
+    result = service.inspect_ck_resources_by_subject(
         request.request_user_union_id,
         request.request_user_open_id,
         request.request_lark_app_id,
@@ -340,20 +351,22 @@ def agent_inspect_ck_resources_by_subject(request: ResourcesBySubjectRequest) ->
         request.target_roles,
         audit_context=request.audit_context(),
     )
+    return _audit_http_result(result, response)
 
 
 @app.post(
     "/agent/audit-ck-default-role-baseline", dependencies=[Depends(require_internal_http_auth)]
 )
 def agent_audit_ck_default_role_baseline(
-    request: MetadataSnapshotRefreshRequest,
+    request: MetadataSnapshotRefreshRequest, response: Response,
 ) -> dict[str, Any]:
-    return service.audit_ck_default_role_baseline(
+    result = service.audit_ck_default_role_baseline(
         request.request_user_union_id,
         request.request_user_open_id,
         request.request_lark_app_id,
         audit_context=request.audit_context(),
     )
+    return _audit_http_result(result, response)
 
 
 def main() -> None:

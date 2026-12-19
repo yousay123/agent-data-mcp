@@ -1,11 +1,10 @@
 import { toolFailureReceipt } from './validation-diagnostics.js';
 import { protectedValidationWireFailure } from './protected-validation-failure.js';
+import { createHash } from 'node:crypto';
+import { ACCESS_AUDIT_LIMIT_CODE, accessAuditLimitReceipt, isAccessAuditTool } from './access-audit-response.js';
 
 const CATALOG_TOOLS = new Set([
   'data_mcp_identity_probe', 'data_mcp_query_plan', 'search_metadata_snapshot',
-]);
-const ACCESS_AUDIT_TOOLS = new Set([
-  'inspect_ck_subjects_by_table', 'inspect_ck_resources_by_subject', 'audit_ck_default_role_baseline',
 ]);
 const ACCESS_AUDIT_FIELDS = new Set([
   'status', 'result_class', 'verdict', 'scope', 'scope_notice', 'audit_id', 'execution_identity',
@@ -14,6 +13,7 @@ const ACCESS_AUDIT_FIELDS = new Set([
   'differences', 'system_tables_projection', 'system_tables_schema_fingerprint',
   'system_tables_metadata_fingerprint', 'system_tables_distributed_fingerprint',
   'has_column_grants', 'error_code', 'node_errors', 'inconclusive_subjects', 'resource_metadata_anomalies',
+  'identical_nodes', 'node_fingerprints', 'results_omitted', 'node_results_omitted',
 ]);
 const ACCESS_AUDIT_ERROR_CODES = new Set([
   'access_audit_incomplete', 'access_inspection_incomplete', 'access_inspection_metadata_incomplete',
@@ -50,6 +50,19 @@ function auditRecord(value) {
     auditScalar(field) || (Array.isArray(field) && field.every(entry => typeof entry === 'string')));
 }
 
+function auditNodeFingerprint(rows) {
+  // Audit records have scalar fields or string arrays. Sort object keys, keep
+  // record order and array order, matching the service's ordered fingerprint.
+  const hash = createHash('sha256');
+  hash.update('[');
+  for (const [index, row] of rows.entries()) {
+    if (index) hash.update(',');
+    hash.update(JSON.stringify(Object.fromEntries(Object.keys(row).sort().map(key => [key, row[key]]))));
+  }
+  hash.update(']');
+  return hash.digest('hex');
+}
+
 function accessAuditBody(name, body) {
   const cluster = body.scope === 'configured_cluster';
   if ((!cluster && body.scope !== 'single_endpoint') || body.execution_identity !== 'caller_bound'
@@ -73,7 +86,27 @@ function accessAuditBody(name, body) {
   if (body.node_results !== undefined
     && (!hasOnlyFields(body.node_results, nodes)
       || !Object.values(body.node_results).every(rows => safeArray(rows, scopedRecord)))) return false;
-  if (cluster && body.status === 'success' && !baseline
+  const compact = body.identical_nodes !== undefined || body.node_fingerprints !== undefined
+    || body.results_omitted !== undefined || body.node_results_omitted !== undefined;
+  if (compact) {
+    if (!cluster || baseline || body.status !== 'success'
+      || !body.node_results || Object.keys(body.node_results).length !== 1
+      || !safeArray(body.identical_nodes, nodeId) || !unique(body.identical_nodes)
+      || body.identical_nodes.length !== nodes.size
+      || !hasOnlyFields(body.node_fingerprints, nodes) || Object.keys(body.node_fingerprints).length !== nodes.size
+      || !Object.values(body.node_fingerprints).every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value))
+      || new Set(Object.values(body.node_fingerprints)).size !== 1
+      || !Array.isArray(body.differences) || body.differences.length !== 0) return false;
+    const [representative, rows] = Object.entries(body.node_results)[0];
+    const fingerprint = body.node_fingerprints[representative];
+    if (name === 'inspect_ck_resources_by_subject') {
+      if (body.results_omitted !== 'see_node_results' || body.node_results_omitted !== undefined
+        || body.results.length !== 0 || auditNodeFingerprint(rows) !== fingerprint) return false;
+    } else if (name === 'inspect_ck_subjects_by_table') {
+      if (body.node_results_omitted !== 'see_results' || body.results_omitted !== undefined
+        || rows.length !== 0 || auditNodeFingerprint(body.results) !== fingerprint) return false;
+    } else return false;
+  } else if (cluster && body.status === 'success' && !baseline
     && (!body.node_results || Object.keys(body.node_results).length !== nodes.size)) return false;
   if (body.differences !== undefined && !safeArray(body.differences, entry =>
     hasOnlyFields(entry, ACCESS_AUDIT_DIFFERENCE_FIELDS) && scopedRecord(entry.item)
@@ -99,7 +132,7 @@ function accessAuditBody(name, body) {
     hasOnlyFields(entry, ACCESS_AUDIT_NODE_ERROR_FIELDS) && Object.values(entry).every(auditScalar)
       && (nodeId(entry.node) || entry.node === 'all' || (cluster && entry.node === 'cluster'))
       && typeof entry.reason === 'string' && /^[A-Za-z][A-Za-z0-9_.:-]{0,127}$/.test(entry.reason))) return false;
-  const nested = new Set([baseline ? 'anomalies' : 'results', 'node_results', 'differences', 'inconclusive_subjects', 'node_errors', 'resource_metadata_anomalies']);
+  const nested = new Set([baseline ? 'anomalies' : 'results', 'node_results', 'differences', 'inconclusive_subjects', 'node_errors', 'resource_metadata_anomalies', 'identical_nodes', 'node_fingerprints']);
   if (!Object.entries(body).every(([key, value]) => nested.has(key) || auditScalar(value)
     || safeArray(value, entry => typeof entry === 'string'))) return false;
   if (body.status === 'success') return body.node_errors === undefined && body.error_code === undefined;
@@ -258,8 +291,11 @@ export function receiptOnlyToolResult(name, result, caller) {
   if (CATALOG_TOOLS.has(name)) return result;
   let body;
   try { body = JSON.parse(result?.content?.[0]?.text); } catch { body = {}; }
-  if (ACCESS_AUDIT_TOOLS.has(name)) {
+  if (isAccessAuditTool(name)) {
     if (body && accessAuditBody(name, body)) return { content: [result.content[0]] };
+    if (body?.status === 'error' && body.error_code === ACCESS_AUDIT_LIMIT_CODE) {
+      return { content: [{ type: 'text', text: JSON.stringify(accessAuditLimitReceipt(body.audit_id)) }] };
+    }
     if (body?.status === 'success') body = { status: 'error', error_code: 'access_audit_receipt_invalid' };
   }
   if (name === 'run_ck_permission_metadata_for_user' && body?.status === 'success') {

@@ -461,11 +461,11 @@ def test_access_inspection_endpoints_forward_explicit_scopes(monkeypatch) -> Non
 
     def fake_subjects(*args, audit_context):
         captured["subjects"] = (args, audit_context)
-        return {"status": "success", "verdict": "consistent"}
+        return {"status": "success", "verdict": "consistent", "audit_id": "access_audit_" + "a" * 32}
 
     def fake_resources(*args, audit_context):
         captured["resources"] = (args, audit_context)
-        return {"status": "success", "verdict": "consistent"}
+        return {"status": "success", "verdict": "consistent", "audit_id": "access_audit_" + "b" * 32}
 
     monkeypatch.setattr(api_module.service, "inspect_ck_subjects_by_table", fake_subjects)
     monkeypatch.setattr(api_module.service, "inspect_ck_resources_by_subject", fake_resources)
@@ -488,7 +488,9 @@ def test_access_inspection_endpoints_forward_explicit_scopes(monkeypatch) -> Non
     )
 
     assert subjects.status_code == 200
+    assert subjects.headers["X-Data-MCP-Audit-Id"] == "access_audit_" + "a" * 32
     assert resources.status_code == 200
+    assert resources.headers["X-Data-MCP-Audit-Id"] == "access_audit_" + "b" * 32
     assert captured["subjects"][0] == ("on_user", "ou_user", "cli_allowed", ["demo.orders"])
     assert captured["resources"][0] == (
         "on_user",
@@ -518,3 +520,17 @@ def test_access_inspection_endpoints_reject_sql(path, scope, monkeypatch) -> Non
         json={"request_user_union_id": "on_user", **scope, "sql": "SELECT 1"},
     )
     assert response.status_code == 422
+
+
+def test_access_audit_http_header_only_exposes_valid_audit_id(monkeypatch):
+    set_internal_auth(monkeypatch, "test-token")
+    monkeypatch.setattr(api_module.service, "inspect_ck_resources_by_subject", lambda *args, **kwargs: {
+        "status": "error", "audit_id": "synthetic_invalid_reference",
+    })
+    response = TestClient(app).post(
+        "/agent/inspect-ck-resources-by-subject", headers={"X-Internal-Auth": "test-token"},
+        json={"request_user_union_id": "on_synthetic", "request_user_open_id": "ou_synthetic",
+              "request_lark_app_id": "cli_synthetic", "caller_sender_type": "user", "target_roles": ["sample_role"]},
+    )
+    assert response.status_code == 200
+    assert "X-Data-MCP-Audit-Id" not in response.headers
