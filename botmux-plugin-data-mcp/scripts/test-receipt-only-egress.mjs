@@ -185,3 +185,47 @@ const filtered = receiptOnlyToolResult('deliver_query_result_for_user', envelope
 assert.strictEqual(filtered._meta.botmuxHostDelivery, envelope._meta.botmuxHostDelivery);
 assert.deepEqual(JSON.parse(filtered.content[0].text), { status: 'submitted' });
 console.log('receipt-only egress behavior tests passed');
+
+// Independently constructed two-node permission metadata, without host names or credentials.
+const clusterNodes = ['node_1_1', 'node_1_2'];
+const clusterGrant = { record_type: 'grant', subject_type: 'role', subject_name: 'sample_role',
+  database: 'demo', table: 'sample_events', resource_kind: 'orphan' };
+const presence = { database: 'demo', table: 'sample_events', kind: 'orphan_grant', present_on: [], missing_on: clusterNodes };
+const clusterAudit = {
+  status: 'success', result_class: 'success', verdict: 'partial', scope: 'configured_cluster',
+  execution_identity: 'caller_bound', audit_id: `access_audit_${'a'.repeat(32)}`,
+  cross_node_compared: true, expected_nodes: clusterNodes, observed_nodes: clusterNodes,
+  results: [clusterGrant], node_results: Object.fromEntries(clusterNodes.map(node => [node, [clusterGrant]])),
+  differences: [], resource_metadata_anomalies: [presence],
+};
+const resourceAudit = body => publicBody('inspect_ck_resources_by_subject', body);
+assert.deepEqual(resourceAudit(clusterAudit), clusterAudit);
+const partialPresence = { ...presence, kind: 'partial_presence', present_on: [clusterNodes[0]], missing_on: [clusterNodes[1]] };
+const partialAudit = { ...clusterAudit, resource_metadata_anomalies: [partialPresence] };
+assert.deepEqual(resourceAudit(partialAudit), partialAudit);
+for (const invalid of [
+  { ...clusterAudit, observed_nodes: [clusterNodes[0]] },
+  { ...clusterAudit, cross_node_compared: false },
+  { ...clusterAudit, expected_nodes: [clusterNodes[0], 'private-host'], observed_nodes: [clusterNodes[0], 'private-host'] },
+  { ...clusterAudit, node_results: { ...clusterAudit.node_results, 'private-host': [] } },
+  { ...clusterAudit, resource_metadata_anomalies: [{ ...presence, missing_on: [clusterNodes[0], clusterNodes[0]] }] },
+  { ...clusterAudit, resource_metadata_anomalies: [{ ...partialPresence, kind: 'orphan_grant' }] },
+  { ...clusterAudit, resource_metadata_anomalies: [{ ...presence, endpoint: 'PRIVATE_ENDPOINT' }] },
+  { ...clusterAudit, resource_metadata_anomalies: undefined },
+  { ...clusterAudit, verdict: 'consistent' },
+  { ...clusterAudit, scope: 'single_endpoint' },
+  { ...clusterAudit, execution_identity: 'unbound' },
+]) {
+  assert.deepEqual(resourceAudit(invalid), { status: 'error', error_code: 'access_audit_receipt_invalid', message: 'Data request failed' });
+}
+const failedClusterAudit = {
+  status: 'error', result_class: 'inconclusive', verdict: 'inconclusive', scope: 'configured_cluster',
+  execution_identity: 'caller_bound', audit_id: clusterAudit.audit_id, cross_node_compared: false,
+  expected_nodes: clusterNodes, observed_nodes: [clusterNodes[0]], results: [], node_results: {}, differences: [],
+  error_code: 'access_audit_incomplete', node_errors: [{ node: clusterNodes[1], reason: 'cluster_node_mismatch' }],
+};
+assert.deepEqual(resourceAudit(failedClusterAudit), failedClusterAudit);
+const invalidFailedAudit = resourceAudit({ ...failedClusterAudit, node_errors: [{ node: 'private-host', reason: 'cluster_node_mismatch' }] });
+assert.equal(invalidFailedAudit.status, 'error');
+assert(!Object.hasOwn(invalidFailedAudit, 'node_errors'));
+assert(!JSON.stringify(invalidFailedAudit).includes('private-host'));

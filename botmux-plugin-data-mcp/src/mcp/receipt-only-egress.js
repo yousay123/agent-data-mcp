@@ -13,10 +13,10 @@ const ACCESS_AUDIT_FIELDS = new Set([
   'mode', 'target_tables', 'target_accounts', 'target_roles', 'anomalies', 'results', 'node_results',
   'differences', 'system_tables_projection', 'system_tables_schema_fingerprint',
   'system_tables_metadata_fingerprint', 'system_tables_distributed_fingerprint',
-  'has_column_grants', 'error_code', 'node_errors', 'inconclusive_subjects',
+  'has_column_grants', 'error_code', 'node_errors', 'inconclusive_subjects', 'resource_metadata_anomalies',
 ]);
 const ACCESS_AUDIT_ERROR_CODES = new Set([
-  'access_inspection_incomplete', 'access_inspection_metadata_incomplete',
+  'access_audit_incomplete', 'access_inspection_incomplete', 'access_inspection_metadata_incomplete',
   'access_inspection_result_limit_exceeded', 'resource_metadata_incomplete', 'column_level_requires_review',
 ]);
 const ACCESS_AUDIT_SUBJECT_FIELDS = new Set(['subject_type', 'subject_name']);
@@ -33,6 +33,8 @@ const ACCESS_AUDIT_NODE_ERROR_FIELDS = new Set([
   'node', 'reason', 'database', 'table',
 ]);
 const ACCESS_AUDIT_DIFFERENCE_FIELDS = new Set(['item', 'present_on', 'missing_on']);
+const ACCESS_AUDIT_PRESENCE_FIELDS = new Set(['database', 'table', 'kind', 'present_on', 'missing_on']);
+const AUDIT_NODE_ID = /^node_[1-9][0-9]{0,2}_[1-9][0-9]{0,2}$/;
 
 function hasOnlyFields(value, allowed) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -49,24 +51,55 @@ function auditRecord(value) {
 }
 
 function accessAuditBody(name, body) {
-  if (body.scope !== 'single_endpoint' || body.execution_identity !== 'caller_bound'
+  const cluster = body.scope === 'configured_cluster';
+  if ((!cluster && body.scope !== 'single_endpoint') || body.execution_identity !== 'caller_bound'
     || !hasOnlyFields(body, ACCESS_AUDIT_FIELDS)) return false;
   const safeArray = (value, accepts) => Array.isArray(value) && value.every(accepts);
+  const unique = value => new Set(value).size === value.length;
+  let nodes = new Set(['single_endpoint']);
+  if (cluster) {
+    if (!safeArray(body.expected_nodes, node => typeof node === 'string' && AUDIT_NODE_ID.test(node))
+      || !unique(body.expected_nodes) || body.expected_nodes.length > 64
+      || !safeArray(body.observed_nodes, node => body.expected_nodes.includes(node))
+      || !unique(body.observed_nodes)) return false;
+    nodes = new Set(body.expected_nodes);
+    if (body.status === 'success' && (!nodes.size || body.observed_nodes.length !== nodes.size
+      || body.cross_node_compared !== (nodes.size > 1))) return false;
+  }
+  const nodeId = node => nodes.has(node);
+  const scopedRecord = entry => auditRecord(entry) && (entry.node === undefined || nodeId(entry.node));
   const baseline = name === 'audit_ck_default_role_baseline';
-  if (baseline ? !safeArray(body.anomalies, auditRecord) : !safeArray(body.results, auditRecord)) return false;
+  if (baseline ? !safeArray(body.anomalies, scopedRecord) : !safeArray(body.results, scopedRecord)) return false;
   if (body.node_results !== undefined
-    && (!hasOnlyFields(body.node_results, new Set(['single_endpoint']))
-      || !Object.values(body.node_results).every(rows => safeArray(rows, auditRecord)))) return false;
+    && (!hasOnlyFields(body.node_results, nodes)
+      || !Object.values(body.node_results).every(rows => safeArray(rows, scopedRecord)))) return false;
+  if (cluster && body.status === 'success' && !baseline
+    && (!body.node_results || Object.keys(body.node_results).length !== nodes.size)) return false;
   if (body.differences !== undefined && !safeArray(body.differences, entry =>
-    hasOnlyFields(entry, ACCESS_AUDIT_DIFFERENCE_FIELDS) && auditRecord(entry.item)
-      && safeArray(entry.present_on, node => node === 'single_endpoint')
-      && safeArray(entry.missing_on, node => node === 'single_endpoint'))) return false;
+    hasOnlyFields(entry, ACCESS_AUDIT_DIFFERENCE_FIELDS) && scopedRecord(entry.item)
+      && safeArray(entry.present_on, nodeId) && safeArray(entry.missing_on, nodeId))) return false;
+  if (cluster && name === 'inspect_ck_resources_by_subject' && body.status === 'success'
+    && !Array.isArray(body.resource_metadata_anomalies)) return false;
+  if (body.resource_metadata_anomalies !== undefined) {
+    if (!cluster || name !== 'inspect_ck_resources_by_subject' || body.status !== 'success'
+      || !safeArray(body.resource_metadata_anomalies, entry =>
+        hasOnlyFields(entry, ACCESS_AUDIT_PRESENCE_FIELDS)
+        && typeof entry.database === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(entry.database)
+        && typeof entry.table === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(entry.table)
+        && safeArray(entry.present_on, nodeId) && safeArray(entry.missing_on, nodeId)
+        && entry.missing_on.length > 0
+        && entry.present_on.length + entry.missing_on.length === nodes.size
+        && new Set([...entry.present_on, ...entry.missing_on]).size === nodes.size
+        && entry.kind === (entry.present_on.length ? 'partial_presence' : 'orphan_grant'))) return false;
+    if (body.resource_metadata_anomalies.length && body.verdict !== 'partial') return false;
+  }
   if (body.inconclusive_subjects !== undefined && !safeArray(body.inconclusive_subjects, entry =>
     hasOnlyFields(entry, ACCESS_AUDIT_SUBJECT_FIELDS) && Object.values(entry).every(auditScalar))) return false;
   if (body.node_errors !== undefined && !safeArray(body.node_errors, entry =>
     hasOnlyFields(entry, ACCESS_AUDIT_NODE_ERROR_FIELDS) && Object.values(entry).every(auditScalar)
+      && (nodeId(entry.node) || entry.node === 'all' || (cluster && entry.node === 'cluster'))
       && typeof entry.reason === 'string' && /^[A-Za-z][A-Za-z0-9_.:-]{0,127}$/.test(entry.reason))) return false;
-  const nested = new Set([baseline ? 'anomalies' : 'results', 'node_results', 'differences', 'inconclusive_subjects', 'node_errors']);
+  const nested = new Set([baseline ? 'anomalies' : 'results', 'node_results', 'differences', 'inconclusive_subjects', 'node_errors', 'resource_metadata_anomalies']);
   if (!Object.entries(body).every(([key, value]) => nested.has(key) || auditScalar(value)
     || safeArray(value, entry => typeof entry === 'string'))) return false;
   if (body.status === 'success') return body.node_errors === undefined && body.error_code === undefined;

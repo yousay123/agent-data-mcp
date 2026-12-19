@@ -182,6 +182,7 @@ def health() -> dict[str, Any]:
             "execution_identity": "caller_bound",
             "general_query_identity": "caller_bound",
             "caller_allowlist_configured": bool(settings.access_audit_allowed_union_ids.strip()),
+            "cluster_configured": bool(settings.access_audit_cluster_nodes.strip()),
             "table_function_policy": "reject",
         },
     }

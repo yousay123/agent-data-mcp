@@ -178,7 +178,7 @@ def search_dlc_tables_for_user(
 def inspect_ck_subjects_by_table(
     target_tables: list[str], ctx: Context | None = None
 ) -> dict[str, Any]:
-    """List direct/inherited ClickHouse access holders for explicit tables."""
+    """List direct/inherited ClickHouse access holders for explicit tables; check returned scope."""
     identity = _required_hidden_identity(ctx)
     return service.inspect_ck_subjects_by_table(
         request_user_union_id=identity["request_user_union_id"],
@@ -195,7 +195,7 @@ def inspect_ck_resources_by_subject(
     target_roles: list[str] | None = None,
     ctx: Context | None = None,
 ) -> dict[str, Any]:
-    """List direct/inherited ClickHouse resources for explicit accounts or roles."""
+    """List direct/inherited ClickHouse resources; configured cluster audits include resource_metadata_anomalies."""
     identity = _required_hidden_identity(ctx)
     return service.inspect_ck_resources_by_subject(
         request_user_union_id=identity["request_user_union_id"],
@@ -209,7 +209,7 @@ def inspect_ck_resources_by_subject(
 
 @mcp.tool()
 def audit_ck_default_role_baseline(ctx: Context | None = None) -> dict[str, Any]:
-    """Schedule-only entry-point DEFAULT ROLE ALL baseline; returns anomalies only."""
+    """Schedule-only DEFAULT ROLE ALL baseline in the returned audit scope; anomalies only."""
     identity = _required_hidden_identity(ctx)
     return service.audit_ck_default_role_baseline(
         request_user_union_id=identity["request_user_union_id"],

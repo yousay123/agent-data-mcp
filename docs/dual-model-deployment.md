@@ -160,11 +160,19 @@ botmux plugin enable data-mcp --bot <BOT_NAME_OR_INDEX>
 
 ### 只看回执时的 ClickHouse 权限元数据
 
-- `inspect_ck_subjects_by_table`、`inspect_ck_resources_by_subject` 和定时专用的 `audit_ck_default_role_baseline` 可将成功的固定模板审计结果直接返回编排模型。沿用数据服务的可信调用身份、审计白名单、目标范围、速率与入口节点限制。已绑定调用人的结构化不确定结果可返回审计编号、目标主体或表以及受控的节点说明；越界字段和传输故障沿用脱敏回执。
+- `inspect_ck_subjects_by_table`、`inspect_ck_resources_by_subject` 和定时专用的 `audit_ck_default_role_baseline` 可将成功的固定模板审计结果直接返回编排模型。沿用数据服务的可信调用身份、审计白名单、目标范围、速率与审计范围限制。已绑定调用人的结构化不确定结果可返回审计编号、目标主体或表以及受控的节点说明；越界字段和传输故障沿用脱敏回执。
 - 权限查重先调用 `validate_sql_for_user`，再用同一 SQL 和计划 ID 调用 `run_ck_permission_metadata_for_user`。数据服务按 SQL 结构判定，只开放单独查询 `system.users` 的 `name`、`default_roles_all`、`default_roles_list`、`default_roles_except` 白名单，以及对明确库名和表名查询 `system.tables` 的 `database`、`name`、`engine`。允许安全的计数和固定值存在性检查。混查、嵌套查询、非白名单列和无法确认的语句不走直返，业务查询继续通过 `deliver_query_result_for_user` 交给结果 Agent。
 - 两类直返使用提问人本人的数仓账号，结果限于账号、角色、授权关系及表存在性等权限元数据。业务表行仍由内网加工和受控投递；权限元数据仍按原有访问权限使用。单模型继续走既有查询入口。
 - 表权限审计按 `permission_class` 区分 `full_table`（整表可查）、`partial_columns`（仅部分列）和 `revoked`（现有授权证据下已回收或不可达）。`granted_columns` 给出显式可查列。`excluded_columns` 给出广域授权的撤回列，该类结果表示除列清单外可查。整表授权与列授权同时存在时，结果仍可为 `full_table`，并带 `has_column_grants`。反查主体时，`effective_table_access` 汇总已明确记录的表，原 `grant` 条目仍保留原授权来源和范围。
-- `has_access` 保持整表访问的含义。审计只证明对应入口节点所见的 SELECT 授权闭包，角色是否默认启用仍要查 `active_by_default`。实际行级访问、未枚举的库级资源和跨节点一致性须按返回的审计范围判断。未知授权结构给出 `inconclusive`，并附 `audit_id` 与结构化节点错误。
+- `has_access` 保持整表访问的含义。审计只证明返回范围内各节点所见的 SELECT 授权闭包，角色是否默认启用仍要查 `active_by_default`。实际行级访问、未枚举的库级资源和跨节点一致性须按返回的审计范围判断。未知授权结构给出 `inconclusive`，并附 `audit_id` 与结构化节点错误。
+- `DATA_MCP_ACCESS_AUDIT_CLUSTER_NODES` 为空时保留 `single_endpoint`（入口节点视角）；本配置启用后才允许 `configured_cluster` 结论。由数据服务管理员在私有环境配置完整节点清单，不接受工具参数传入。配置样例（纯合成）：
+
+  ```json
+  {"cluster":"sample_cluster","nodes":[{"shard":1,"replica":1,"hostname":"sample-one","endpoint":"https://first.example.invalid:8443/"},{"shard":1,"replica":2,"hostname":"sample-two","endpoint":"https://second.example.invalid:8443/"}]}
+  ```
+
+  `shard`、`replica` 必须与 `system.clusters` 中的完整集群记录对应，`hostname` 是实际 `hostName()` 返回值，`endpoint` 是节点专属 HTTP(S) 入口。不得配置负载均衡地址、账号或密码；逐节点复用可信调用人的凭证。节点集合最多 64 个。入口及各节点的拓扑、实际主机身份、调用账号、版本与系统表结构均须核验。每次元数据读取也校验主机和账号，包括空结果。任何节点不可达、配置不全、身份不符、结构异常或结果超限均为 `inconclusive`。
+- 主体反查在完整集群证据下额外返回 `resource_metadata_anomalies`。`orphan_grant` 表示所有已验证节点均无该显式 ACL 记录对应的表；`partial_presence` 表示部分节点有表，`present_on`/`missing_on` 为分片和副本序号组成的节点标签。记录含正向授权与回收记录，实际权限类别仍以原始授权证据为准。存在异常时结论为 `partial`，不会把缺表节点当成有实际表访问能力。调用人必须具备相应表的元数据可见权限，否则空结果无法证明表不存在，返回 `resource_visibility_unproven`。核对是一次有界只读检查，不会修改权限或表，不提供自动缩权操作。
 - 新查询工具需同步更新 Data MCP 服务、插件和宿主 Gateway。宿主未登记该工具时默认拒绝，需由宿主维护方审查并应用 [权限元数据工具补丁](patches/botmux-ck-permission-metadata.patch)，先执行 `git apply --check` 并测试，再在 TEST 加载。该补丁只登记一个元数据工具，普通查询与交付工具类别保留原策略。
 
 ## 7. 可选：机器人创建多维表格后转交
