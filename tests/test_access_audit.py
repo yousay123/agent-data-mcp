@@ -1496,3 +1496,45 @@ def test_cluster_aggregate_rejects_complete_but_over_limit_response():
                  "audit_count": "3", "audit_rows": [["sample_one"], ["sample_two"], ["sample_three"]]}]
     with pytest.raises(RuntimeError, match="cluster_metadata_result_limit_exceeded"):
         cluster.query_rows(fetch, node, "SELECT name FROM system.tables", ("name",))
+
+
+@pytest.mark.parametrize("endpoint,error_node", [
+    (ENTRY.endpoint, "cluster"),
+    (NODES[1]["endpoint"], NODE_IDS[1]),
+])
+def test_topology_response_user_must_match_trusted_caller(endpoint, error_node):
+    cluster = SyntheticCluster()
+
+    def modify(node, sql, data):
+        if "system.clusters" in sql and cluster.calls[-1][0] == endpoint:
+            for row in data:
+                row["audit_user"] = "different_user"
+        return data
+
+    cluster.modify = modify
+    result = cluster.resources()
+    assert result["status"] == "error" and result["verdict"] == "inconclusive"
+    assert result["results"] == [] and "resource_metadata_anomalies" not in result
+    assert result["node_errors"] == [{"node": error_node, "reason": "cluster_identity_mismatch"}]
+
+
+def test_table_metadata_schema_fingerprints_must_match_across_nodes():
+    cluster = SyntheticCluster()
+    for snapshot in cluster.snapshots.values():
+        snapshot["grants"].append(_grant("missing_everywhere"))
+
+    def modify(node, sql, data):
+        if node == NODE_IDS[1] and "system.columns" in sql and "table = 'tables'" in sql:
+            # Both nodes expose the required four column names in the correct
+            # order, but one column's type has changed on the second node.
+            for row in data[0]["audit_rows"]:
+                if row[2] == "engine_full":
+                    row[3] = "Nullable(String)"
+        return data
+
+    cluster.modify = modify
+    result = cluster.resources()
+    assert result["status"] == "error" and result["verdict"] == "inconclusive"
+    assert result["error_code"] == "access_inspection_metadata_incomplete"
+    assert result["results"] == [] and "resource_metadata_anomalies" not in result
+    assert result["node_errors"] == [{"node": "cluster", "reason": "cluster_schema_mismatch"}]
