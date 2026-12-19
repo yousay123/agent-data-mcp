@@ -101,10 +101,15 @@ function projectValidationFailure(body) {
   });
 }
 
+function usesGenericProjection(caller) {
+  return caller?.source === 'gateway_meta' && Array.isArray(caller.hostCapabilities)
+    && caller.hostCapabilities.includes('protected_status_projection_v1');
+}
+
 export function protectedValidationFailure(body, caller) {
   const result = projectValidationFailure(body);
-  if (!Array.isArray(caller?.hostCapabilities)
-    || !caller.hostCapabilities.includes('validation_sql_identifiers_v1')) delete result.sql_identifiers;
+  if (!usesGenericProjection(caller) && (!Array.isArray(caller?.hostCapabilities)
+    || !caller.hostCapabilities.includes('validation_sql_identifiers_v1'))) delete result.sql_identifiers;
   return result;
 }
 
@@ -114,8 +119,7 @@ export function protectedValidationFailure(body, caller) {
 export function protectedValidationWireFailure(body, caller) {
   const result = protectedValidationFailure(body, caller);
   const capabilities = caller?.hostCapabilities;
-  if (caller?.source !== 'gateway_meta' || !Array.isArray(capabilities)
-    || !capabilities.includes('protected_status_projection_v1')) return result;
+  if (!usesGenericProjection(caller)) return result;
   // The two projection contracts must be mutually exclusive. Incomplete
   // receipts fail closed at either host projector if the host disagrees.
   if (capabilities.includes('validation_sql_identifiers_v1')) return unavailable();
@@ -126,8 +130,11 @@ export function protectedValidationWireFailure(body, caller) {
     ...fields,
     ...(ck_error_name !== undefined ? { engine_error_name: ck_error_name } : {}),
     ...(ck_error_code !== undefined ? { engine_error_code: ck_error_code } : {}),
-    // Generic v1 currently supports scalar diagnostics. The host reconstructs
-    // this fixed text; no service-provided wording or identifiers are needed.
+    // The declared host projection independently binds these bounded names
+    // to both the original and forwarded SQL, only for analysis-time errors.
+    ...(sql_identifiers && fields.issue_codes.length === 1 && fields.issue_codes[0] === 'sql_error'
+      ? { sql_identifiers } : {}),
+    // The host reconstructs this fixed text without service-provided wording.
     masked_message: fields.issue_codes.length === 1
       ? SUMMARIES[fields.issue_codes[0]] : 'Validation failed with multiple issue classes',
   };

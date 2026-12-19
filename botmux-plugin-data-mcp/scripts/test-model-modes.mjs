@@ -235,7 +235,8 @@ try{
   mixed.call('validate_sql_for_user',diagnosticArgs,{...genericCaller,hostCapabilities:[...genericCaller.hostCapabilities,'validation_sql_identifiers_v1']}),
  ]);
  assert.deepEqual(payload(diagnostics[0]),{status:'validation_error',issue_codes:['sql_error'],
-  engine_error_name:'UNKNOWN_IDENTIFIER',engine_error_code:47,retryable:false,masked_message:'SQL expression is invalid'});
+  engine_error_name:'UNKNOWN_IDENTIFIER',engine_error_code:47,sql_identifiers:['synthetic_missing'],
+  retryable:false,masked_message:'SQL expression is invalid'});
  assert.deepEqual(payload(diagnostics[1]),{status:'validation_error',issue_codes:['sql_error'],
   ck_error_name:'UNKNOWN_IDENTIFIER',ck_error_code:47,sql_identifiers:['synthetic_missing'],retryable:false,
   masked_message:'Unknown identifier [redacted]'});
