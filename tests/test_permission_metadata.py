@@ -58,9 +58,10 @@ def test_metadata_sql_is_classified_and_normalized(sql, table):
     assert classify_ck_permission_metadata(classified[1], 32000) == classified
 
 
-def test_metadata_execution_reuses_identity_and_plan_and_keeps_business_plan_unconsumed(monkeypatch):
+def test_metadata_execution_reuses_identity_and_plan_and_keeps_business_plan_unconsumed(monkeypatch, tmp_path):
     service = DataMcpService(build_container(Settings(
         METADATA_PROVIDER="memory", CREDENTIAL_PROVIDER="memory",
+        DATA_MCP_PERMISSION_MAPPING_FILE=tmp_path / "unavailable.json",
     )))
     calls = []
 

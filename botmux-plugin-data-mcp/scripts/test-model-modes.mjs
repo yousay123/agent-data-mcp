@@ -300,6 +300,23 @@ try{
  assert.equal(requests.at(-1).request_user_union_id,caller.requestUserUnionId);
  assert.equal(requests.at(-1).query_plan_id,permissionArgs.query_plan_id);
  assert.equal(requests.at(-1).datasource,'tchouse-c');
+ const configuredPermission={status:'success',datasource:'tchouse-c',permission_metadata_kind:'configured_mapping',
+  permission_metadata_table:'sample_directory.sample_links',columns:[{name:'mapped_label',type:'String'}],
+  rows:[{mapped_label:'synthetic_label'}],row_count:1};
+ permissionResponse=configuredPermission;
+ assert.deepEqual(payload(await required.call(permissionTool,{...permissionArgs,permission_metadata_kind:'configured_mapping'})),configuredPermission);
+ assert(!Object.hasOwn(requests.at(-1),'permission_metadata_kind'),'model arguments cannot mint a service marker');
+ for (const malformed of [
+  {...configuredPermission,permission_metadata_kind:undefined},
+  {...configuredPermission,permission_metadata_kind:'unknown_mapping'},
+  {...configuredPermission,permission_metadata_table:'sample_directory.sample_links\n'},
+  {...configuredPermission,debug:'SYNTHETIC_UNAPPROVED'},
+  {...configuredPermission,row_count:2},
+ ]) {
+  permissionResponse=malformed;
+  assert.equal(payload(await required.call(permissionTool,permissionArgs)).error_code,'permission_metadata_receipt_invalid');
+ }
+ permissionResponse=configuredPermission;
  const beforePermissionDenied=requests.length;
  assert.equal(payload(await required.call(permissionTool,permissionArgs,{...caller,senderType:'bot'})).error_code,'trusted_human_or_schedule_required');
  assert.equal(requests.length,beforePermissionDenied);

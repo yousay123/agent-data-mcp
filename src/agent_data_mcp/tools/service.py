@@ -13,7 +13,13 @@ from agent_data_mcp.credentials.base import (
     CredentialMappingUnavailable,
     UnsupportedCredentialDatasource,
 )
-from agent_data_mcp.db.permission_metadata import classify_ck_permission_metadata
+from agent_data_mcp.db.permission_metadata import (
+    PermissionMappingConfigurationError,
+    classify_ck_permission_metadata,
+    classify_configured_permission_mapping,
+    load_permission_mapping_policies,
+    mapping_response_matches,
+)
 from agent_data_mcp.dependencies import Container
 from agent_data_mcp.export import (
     ExportError,
@@ -690,12 +696,27 @@ class DataMcpService:
             return scope_or_error
         session_id, trust_domain, task_id = scope_or_error
         permission_metadata = None
+        mapping_query = None
         execution_sql = sql
         if permission_metadata_only:
+            config_invalid = False
             if datasource == "tchouse-c":
                 permission_metadata = classify_ck_permission_metadata(
                     sql, self.container.settings.max_sql_bytes
                 )
+                if permission_metadata is None:
+                    try:
+                        policies = load_permission_mapping_policies(
+                            self.container.settings.permission_mapping_file
+                        )
+                    except PermissionMappingConfigurationError:
+                        policies = {}
+                        config_invalid = True
+                    mapping_query = classify_configured_permission_mapping(
+                        sql, self.container.settings.max_sql_bytes, policies
+                    )
+                    if mapping_query is not None:
+                        permission_metadata = (mapping_query.table, mapping_query.sql)
             if permission_metadata is None:
                 error = {
                     "status": Status.VALIDATION_ERROR,
@@ -703,7 +724,14 @@ class DataMcpService:
                     "error_code": "isolated_delivery_required",
                     "message": "仅可直接返回经服务判定的权限元数据；其他查询使用受保护投递",
                 }
-                self._audit_query_plan_rejection(user, query_plan_id, datasource, error, audit_context)
+                self._audit_query_plan_rejection(
+                    user, query_plan_id, datasource, error, audit_context,
+                    extra_detail={
+                        "permission_metadata_only": True,
+                        "error_code": error["error_code"],
+                        **({"permission_mapping_config_invalid": True} if config_invalid else {}),
+                    },
+                )
                 return error
             _, execution_sql = permission_metadata
         plan_error, plan_run, query_plan_id = self._consume_query_plan(
@@ -732,6 +760,16 @@ class DataMcpService:
             audit_context,
             plan_run.repair_chain_id,
         )
+        if (
+            mapping_query is not None and response.get("status") == Status.SUCCESS
+            and not mapping_response_matches(mapping_query, response)
+        ):
+            response = {
+                "status": Status.ERROR,
+                "result_class": "inconclusive",
+                "error_code": "permission_metadata_receipt_invalid",
+                "tables": [mapping_query.table],
+            }
         retryable_codes = {
             "query_timeout", "datasource_unreachable", "query_concurrency_limit",
             "tc_call_timeout", "signer_unreachable", "credential_resolution_timeout",
@@ -758,6 +796,13 @@ class DataMcpService:
             plan_run,
             response,
             audit_context,
+            extra_detail={
+                "permission_metadata_kind": "configured_mapping",
+                "permission_metadata_table": mapping_query.table,
+                "permission_metadata_columns": list(mapping_query.columns),
+                "permission_metadata_key_count": mapping_query.key_count,
+                "permission_metadata_latest_partition": mapping_query.latest_partition,
+            } if mapping_query is not None else None,
         )
         response = self._attach_query_plan_run(response, plan_run)
         if permission_metadata is not None and response.get("status") == Status.SUCCESS:
@@ -769,6 +814,19 @@ class DataMcpService:
                     "truncated", "truncation_uncertain", "user_limit_reached", "effective_limit",
                 ) if key in response},
                 "permission_metadata_table": permission_metadata[0],
+                **({"permission_metadata_kind": "configured_mapping"} if mapping_query is not None else {}),
+            }
+        if mapping_query is not None:
+            # Even a malformed executor failure cannot attach rows or SQL to a
+            # mapping receipt. The existing plugin projects the fixed code.
+            issues = response.get("issues", [])
+            code = response.get("error_code")
+            if not code and isinstance(issues, list) and len(issues) == 1 and isinstance(issues[0], dict):
+                code = issues[0].get("code")
+            return {
+                "status": response.get("status", Status.ERROR),
+                "result_class": response.get("result_class", "inconclusive"),
+                "error_code": code or "request_failed",
             }
         return response
 
@@ -1307,6 +1365,8 @@ class DataMcpService:
         plan_run: QueryPlanRun,
         response: dict[str, Any],
         audit_context: AuditContext | None,
+        *,
+        extra_detail: dict[str, Any] | None = None,
     ) -> None:
         issue_codes = [
             issue.get("code")
@@ -1339,6 +1399,7 @@ class DataMcpService:
                     "issue_codes": issue_codes,
                     "error_code": safe_error_code,
                     **self._audit_detail(audit_context),
+                    **(extra_detail or {}),
                 },
             )
         )

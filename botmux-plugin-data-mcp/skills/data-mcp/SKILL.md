@@ -381,8 +381,14 @@ The plugin MCP server exposes:
   single-model mode; in dual-model mode it is fail-closed.
 - `run_ck_permission_metadata_for_user`: dual receipt-only permission metadata
   only. Validate the same SQL and pass its plan ID. The service accepts only
-  allowlisted `system.users` fields or an explicit `system.tables` existence
-  lookup by database and table. Use normal protected delivery for other SQL.
+  allowlisted `system.users` fields, an explicit `system.tables` existence
+  lookup by database and table, or administrator-configured exact-key mapping
+  lookups. For a confirmed configured mapping, select only approved explicit
+  columns from one fully qualified table and filter with the approved key
+  column `IN` a bounded list of literals. The service adds the configured latest
+  partition condition itself. Do not guess mapping table or column names, add
+  other conditions or use this tool for ordinary business data. Use normal
+  protected delivery for other SQL; respect service denial.
 - `export_query_to_excel_file`: use for direct query-to-Excel exports in either
   mode. The service generates the workbook without model processing of rows;
   follow the mode-specific file/receipt delivery rules above.
