@@ -1,0 +1,18 @@
+{
+  "tables": [
+    {
+      "table": "sample_directory.sample_links",
+      "key_column": "lookup_key",
+      "return_columns": ["lookup_key", "mapped_label"],
+      "max_keys": 200,
+      "latest_partition": true,
+      "partition_column": "snapshot_slot"
+    },
+    {
+      "table": "sample_directory.sample_static",
+      "key_column": "lookup_key",
+      "return_columns": ["lookup_key", "mapped_label"],
+      "latest_partition": false
+    }
+  ]
+}

@@ -143,7 +143,7 @@ function accessAuditBody(name, body) {
 const PERMISSION_METADATA_TABLES = new Set(['system.users', 'system.tables']);
 const PERMISSION_METADATA_FIELDS = new Set([
   'status', 'datasource', 'query_id', 'columns', 'rows', 'row_count', 'truncated',
-  'truncation_uncertain', 'user_limit_reached', 'effective_limit', 'permission_metadata_table',
+  'truncation_uncertain', 'user_limit_reached', 'effective_limit', 'permission_metadata_table', 'permission_metadata_kind',
 ]);
 const SAFE_STATUSES = new Set([
   'submitted', 'pending', 'delivered', 'failed', 'unknown', 'host_status_required',
@@ -301,7 +301,11 @@ export function receiptOnlyToolResult(name, result, caller) {
   if (name === 'run_ck_permission_metadata_for_user' && body?.status === 'success') {
     // This marker is issued only by the dedicated service endpoint. Never
     // infer permission metadata from model input or rows returned by run-query.
-    if (PERMISSION_METADATA_TABLES.has(body.permission_metadata_table) && body.datasource === 'tchouse-c'
+    const legacy = body.permission_metadata_kind === undefined && PERMISSION_METADATA_TABLES.has(body.permission_metadata_table);
+    const configured = body.permission_metadata_kind === 'configured_mapping'
+      && typeof body.permission_metadata_table === 'string'
+      && /^[A-Za-z_][A-Za-z0-9_]{0,127}\.[A-Za-z_][A-Za-z0-9_]{0,127}$/u.exec(body.permission_metadata_table)?.[0] === body.permission_metadata_table;
+    if ((legacy || configured) && body.datasource === 'tchouse-c'
       && Object.keys(body).every(key => PERMISSION_METADATA_FIELDS.has(key))
       && Array.isArray(body.columns) && Array.isArray(body.rows) && body.row_count === body.rows.length) {
       return { content: [result.content[0]] };

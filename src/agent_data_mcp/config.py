@@ -114,6 +114,9 @@ class Settings(BaseSettings):
     access_audit_allowed_union_ids: str = Field(
         default="", alias="DATA_MCP_ACCESS_AUDIT_ALLOWED_UNION_IDS"
     )
+    permission_mapping_file: Path | None = Field(
+        default=None, alias="DATA_MCP_PERMISSION_MAPPING_FILE"
+    )
     access_audit_cluster_nodes: str = Field(
         default="", alias="DATA_MCP_ACCESS_AUDIT_CLUSTER_NODES"
     )

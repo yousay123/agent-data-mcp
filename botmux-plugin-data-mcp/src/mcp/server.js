@@ -2131,7 +2131,7 @@ function toolSchemas() {
     },
     {
       name: 'run_ck_permission_metadata_for_user',
-      description: 'For protected dual-model ClickHouse only. Use validate_sql_for_user with datasource=tchouse-c first and pass its plan ID and the same SQL. The service can return read-only system.users allowlisted columns or system.tables existence metadata for explicit database/table names. Any other query, including any business rows, must use deliver_query_result_for_user. The service decides the scope with trusted caller identity.',
+      description: 'For protected dual-model ClickHouse only. Use validate_sql_for_user with datasource=tchouse-c first and pass its plan ID and the same SQL. The service can return read-only system.users allowlisted columns, system.tables existence metadata for explicit database/table names, or an administrator-configured mapping lookup. For configured mapping lookups select explicit approved columns from one fully qualified table, with only the approved key column IN a bounded list of literals. The service applies any configured latest partition itself and decides admissibility with trusted caller identity. Any other query must use deliver_query_result_for_user.',
       inputSchema: {
         type: 'object',
         properties: { sql: { type: 'string' }, query_plan_id: { type: 'string' } },

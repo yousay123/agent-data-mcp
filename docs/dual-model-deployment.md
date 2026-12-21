@@ -79,6 +79,7 @@ Python 服务的基础依赖由 `pyproject.toml` 安装：cryptography、fastapi
 | `TCHOUSE_C_JDBC_BASE_URL` / `TCHOUSE_D_JDBC_URL` | 本机数据源/账号解析连接入口，不复制别人的真实地址 |
 | `TCHOUSE_D_USERNAME` / `TCHOUSE_D_PASSWORD` / `TCHOUSE_D_CREDENTIAL_SQL` | 使用 tchouse_d 账号解析时配置；SQL 以 union_id 为参数，返回规定的账号/密码别名 |
 | `METADATA_PROVIDER` / `DATA_MCP_METADATA_SNAPSHOT_TABLE` | 使用实际元数据提供方式和签名快照来源表 |
+| `DATA_MCP_PERMISSION_MAPPING_FILE` | 可选的权限映射查询白名单私有 JSON 绝对路径；未配置或校验失败时关闭映射直返 |
 | `DATA_MCP_ACCESS_AUDIT_CLUSTER_NODES` | 可选的机器级私有完整节点清单，启用前须逐台机器核验所有节点连通性，见下方权限元数据章节 |
 | `DATA_MCP_RESULT_BINDING_HMAC_KEY` | 至少 32 字符的部署本地高熵密钥；不得跨机器随意复制或运行中更换 |
 | `DATA_MCP_NUMERIC_VERIFICATION_TEST_APP_ID` | 可选，启用数字来源核对及本机诊断归档的机器人应用 ID 名单。可填单个，也可用英文逗号分隔多个，如 `cli_examplea,cli_exampleb`。忽略每项两端空白，每项均须匹配 `^cli_[a-z0-9]+$`。未配置、空项或任一非法项都会关闭整份名单。仅对宿主确认且 app ID 精确在名单内的受保护结果生效 |
@@ -175,8 +176,8 @@ botmux plugin enable data-mcp --bot <BOT_NAME_OR_INDEX>
 ### 只看回执时的 ClickHouse 权限元数据
 
 - `inspect_ck_subjects_by_table`、`inspect_ck_resources_by_subject` 和定时专用的 `audit_ck_default_role_baseline` 可将成功的固定模板审计结果直接返回编排模型。沿用数据服务的可信调用身份、审计白名单、目标范围、速率与审计范围限制。已绑定调用人的结构化不确定结果可返回审计编号、目标主体或表以及受控的节点说明；越界字段和传输故障沿用脱敏回执。
-- 权限查重先调用 `validate_sql_for_user`，再用同一 SQL 和计划 ID 调用 `run_ck_permission_metadata_for_user`。数据服务按 SQL 结构判定，只开放单独查询 `system.users` 的 `name`、`default_roles_all`、`default_roles_list`、`default_roles_except` 白名单，以及对明确库名和表名查询 `system.tables` 的 `database`、`name`、`engine`。允许安全的计数和固定值存在性检查。混查、嵌套查询、非白名单列和无法确认的语句不走直返，业务查询继续通过 `deliver_query_result_for_user` 交给结果 Agent。
-- 两类直返使用提问人本人的数仓账号，结果限于账号、角色、授权关系及表存在性等权限元数据。业务表行仍由内网加工和受控投递；权限元数据仍按原有访问权限使用。单模型继续走既有查询入口。
+- 权限查重先调用 `validate_sql_for_user`，再用同一 SQL 和计划 ID 调用 `run_ck_permission_metadata_for_user`。数据服务按 SQL 结构判定，允许单独查询 `system.users` 的 `name`、`default_roles_all`、`default_roles_list`、`default_roles_except` 白名单，以及对明确库名和表名查询 `system.tables` 的 `database`、`name`、`engine`。允许安全的计数和固定值存在性检查，并支持下方可选的精确键映射直返配置。其它 SQL 继续通过 `deliver_query_result_for_user` 交给结果 Agent。
+- 上述直返使用提问人本人的数仓账号，结果限于账号、角色、授权关系及表存在性等权限元数据。业务表行仍由内网加工和受控投递；权限元数据仍按原有访问权限使用。单模型继续走既有查询入口。
 - 表权限审计按 `permission_class` 区分 `full_table`（整表可查）、`partial_columns`（仅部分列）和 `revoked`（现有授权证据下已回收或不可达）。`granted_columns` 给出显式可查列。`excluded_columns` 给出广域授权的撤回列，该类结果表示除列清单外可查。整表授权与列授权同时存在时，结果仍可为 `full_table`，并带 `has_column_grants`。反查主体时，`effective_table_access` 汇总已明确记录的表，原 `grant` 条目仍保留原授权来源和范围。
 - `has_access` 保持整表访问的含义。审计只证明返回范围内各节点所见的 SELECT 授权闭包，角色是否默认启用仍要查 `active_by_default`。实际行级访问、未枚举的库级资源和跨节点一致性须按返回的审计范围判断。未知授权结构给出 `inconclusive`，并附 `audit_id` 与结构化节点错误。
 - 升级前在每一台目标数据服务机器分别检查全部节点的实际 HTTP 端口连通性。以两个节点均使用 8123 为例，在该机器的私有终端执行，两个值均由管理员从部署清单填写：
@@ -207,6 +208,18 @@ botmux plugin enable data-mcp --bot <BOT_NAME_OR_INDEX>
   主体反查的节点记录并集语义保持不变，表持有者查询继续从 `results` 读取。元数据异常但授权记录仍一致时，仍可精简重复记录，`verdict=partial` 和异常清单保留。
 - 权限审计 MCP 回传使用 8 MiB UTF-8 完整 JSON-RPC 帧上限，为宿主 10 MiB stdio 读取缓冲区保留余量。HTTP/Unix socket 审计响应也设同等字节上限。超限返回 `access_inspection_result_limit_exceeded`，带服务端有效 `audit_id`（有记录时），保留连接供缩小目标范围后继续调用。新服务通过固定审计编号响应头让插件即使提前停止读取也能关联审计记录。服务与插件应配套升级，回滚时配套恢复原版本。
 - 新查询工具需同步更新服务、插件和管理员审核的宿主声明。通用对象式声明下，未登记工具默认拒绝。仍使用旧版宿主的部署应核对现有兼容目录；缺少权限元数据工具时由宿主维护方审查 [权限元数据工具补丁](patches/botmux-ck-permission-metadata.patch)，先执行 `git apply --check` 并测试，再加载。
+
+### 可选：配置权限映射直返
+
+仅管理员明确批准的账号映射类字段可配置到本机私有文件。参考纯合成的
+[JSON 示例](../examples/permission-mapping.example.json)，通过私有 env 设置
+`DATA_MCP_PERMISSION_MAPPING_FILE='<ABSOLUTE_PRIVATE_JSON_PATH>'`。真实库表、列名及配置文件只存于目标机器，文件属主须为服务运行用户、权限精确为 0600、普通单链接文件。示例不可作为实际授权清单直接安装。
+
+每个 `tables` 条目需包含完整 `table`（`database.table`）、`key_column`、`return_columns` 和布尔值 `latest_partition`。标识符只接受 ASCII 字母、数字与下划线且首字符非数字，库表名需完全匹配配置。`max_keys` 可省略（默认 200），允许 1–200 个字面量，每个输入项计入上限。`latest_partition=true` 必须填写 `partition_column`，为 false 时省略该列。文件最多 64 KiB，可配置最多 64 张表，每表最多 32 个返回列。重复标识、保留系统库、未知字段或非法类型、权限和文件格式会拒绝整个映射配置。服务每次映射调用重新读取配置；管理员以原子替换更新 JSON，路径变更需重载服务设置。未配置、文件缺失或无效时映射直返关闭，既有系统权限元数据查询仍可用。
+
+调用方按已确认的私有配置生成单表 SELECT，仅投影明确允许的列，并使用一个 `WHERE <KEY_COLUMN> IN (<LITERALS>)` 精确条件。不得添加额外条件、子查询、别名、聚合、连接或排序。先校验原 SQL，再使用相同 SQL 和计划 ID 调用权限元数据工具。服务端确认白名单、构造执行 SQL；如果启用最新分区，服务添加同表 `partition_column = (SELECT max(partition_column) FROM database.table)`，并使用当前调用人的数据库凭证对实际执行 SQL 执行现有只读、列权限与资源检查。若最新分区无匹配键，返回空行，不能回退到旧分区。服务核对响应列与本次允许的投影完全一致才发出 `permission_metadata_kind=configured_mapping` 回执，插件通过专用端点原样返回。映射直返需要服务与插件配套升级，旧服务仍沿用既有权限元数据协议。正常 SQL 执行、单模型及非受保护模式保持原有路径。
+
+审计沿用可信调用身份、查询计划与执行记录，并记录映射表、投影列、键数和最新分区策略；不记录查找键值或业务数据行。请在 TEST 使用真实配置由当前有权限的真人完成验收，再按审批范围升级其它机器。
 
 ## 7. 可选：机器人创建多维表格后转交
 
