@@ -248,3 +248,50 @@ def test_declared_case_sensitive_table_preserves_partition_policy():
     result = guard.validate(user, "SELECT * FROM MixedCase",
                             credential=credential, declared_tables=declared)
     assert any(issue.code == "missing_partition_filter" for issue in result.issues)
+
+
+@pytest.mark.parametrize(("sql", "legacy_code"), [
+    ("SELECT dictGet(concat('Synthetic.', 'Dict'),'v',1)", None),
+    ("SELECT dictGet('Dict','v',1)", None),
+    ("SELECT * FROM currentDatabase().A", None),
+    ("SELECT 1 WHERE 1 IN (remote('example.invalid','Synthetic','A'))", None),
+    ("SELECT * FROM remote('example.invalid','Synthetic','A')", "unsupported_table_function"),
+])
+def test_legacy_claim_keeps_existing_guard_path(tmp_path, monkeypatch, sql, legacy_code):
+    runtime, key, kid, probes, runs = _runtime_with_real_guard(tmp_path, monkeypatch)
+    legacy = sign_token(key, kid, overrides={"jti": "synthetic-legacy"})
+    declared = sign_token(key, kid, overrides={"jti": "synthetic-declared", "requires": []})
+    amber_app.dependency_overrides[get_amber_runtime] = lambda: runtime
+    try:
+        client = TestClient(amber_app)
+        # Neither query can touch a real CK server; probe and executor are fakes.
+        old_response = client.post(
+            "/amber/query", headers={"Authorization": f"Amber {legacy}"}, json={"sql": sql},
+        )
+        assert old_response.status_code == 200
+        old = old_response.json()
+        if legacy_code is None:
+            assert old["status"] == "success"
+            assert len(probes) == 2 and len(runs) == 1
+        else:
+            assert old["status"] == "validation_error"
+            assert old["issues"][0]["code"] == legacy_code
+            assert not probes and not runs
+        before = (list(probes), list(runs))
+
+        new_response = client.post(
+            "/amber/query", headers={"Authorization": f"Amber {declared}"}, json={"sql": sql},
+        )
+        assert new_response.status_code == 200
+        assert new_response.json()["issues"][0]["code"] == "undeclared_table"
+        assert (probes, runs) == before
+    finally:
+        amber_app.dependency_overrides.clear()
+
+    with sqlite3.connect(runtime.state.database) as connection:
+        assert connection.execute(
+            "SELECT status, error_code, count(*) FROM amber_sql_audit GROUP BY status,error_code"
+        ).fetchall() == sorted([
+            ("success" if legacy_code is None else "validation_error", legacy_code, 1),
+            ("validation_error", "undeclared_table", 1),
+        ])
