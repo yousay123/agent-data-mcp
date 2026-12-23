@@ -295,3 +295,88 @@ def test_legacy_claim_keeps_existing_guard_path(tmp_path, monkeypatch, sql, lega
             ("success" if legacy_code is None else "validation_error", legacy_code, 1),
             ("validation_error", "undeclared_table", 1),
         ])
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT * FROM Synthetic.A WHERE ds IN (toDate('2020-01-01'))",
+    "SELECT * FROM Synthetic.A WHERE ds IN (toDate('2020-01-01'),toDate('2020-01-02'))",
+    "SELECT * FROM Synthetic.A WHERE x IN (lower('SYNTHETIC'))",
+    "SELECT * FROM Synthetic.A WHERE x IN (toUInt64(5))",
+    "SELECT * FROM Synthetic.A WHERE x IN CAST(1 AS UInt64)",
+    "SELECT * FROM Synthetic.A WHERE x IN (1+1)",
+    "SELECT notIn(x,lower('SYNTHETIC')) FROM Synthetic.A",
+    "WITH ['x','y'] AS ids SELECT * FROM Synthetic.A WHERE x IN ids",
+    "WITH ['x'] AS xs, xs AS ids SELECT * FROM Synthetic.A WHERE x GLOBAL IN ids",
+    "WITH (SELECT x FROM Synthetic.A) AS ids SELECT 1 IN ids",
+])
+def test_declared_query_with_scalar_in_reaches_ck(tmp_path, monkeypatch, sql):
+    runtime, key, kid, probes, runs = _runtime_with_real_guard(tmp_path, monkeypatch)
+    token = sign_token(key, kid, overrides={"requires": ["Synthetic.A"]})
+    result = runtime.execute(f"Amber {token}", AmberQueryRequest(sql=sql))
+    assert result["status"] == Status.SUCCESS, result
+    assert len(probes) == 2 and len(runs) == 1
+
+
+@pytest.mark.parametrize(("sql", "expected_tables"), [
+    ("WITH ['x'] AS ids SELECT * FROM ids", ["synthetic.ids"]),
+    ("WITH Synthetic.B AS ids SELECT * FROM Synthetic.A WHERE x IN ids", ["Synthetic.A", "Synthetic.B"]),
+    ("WITH ['x'] AS ids SELECT * FROM Synthetic.A WHERE x IN Synthetic.ids", ["Synthetic.A", "Synthetic.ids"]),
+    ("WITH Synthetic.B AS ids SELECT * FROM (WITH ['x'] AS ids SELECT 1 IN ids)", []),
+    ("SELECT * FROM (WITH ['x'] AS ids SELECT 1 IN ids) WHERE 1 IN ids", ["synthetic.ids"]),
+])
+def test_scalar_alias_scope_does_not_hide_actual_tables(sql, expected_tables):
+    tables, issue = declaration_lookup(parse_one_sql(sql), (), "synthetic")
+    assert tables == expected_tables
+    assert bool(issue) == bool(expected_tables)
+
+
+@pytest.mark.parametrize(("source", "label"), [
+    ("remote('SYNTHETIC_ARG','Synthetic','A')", "remote()"),
+    ("cluster('SYNTHETIC_ARG','Synthetic','A')", "cluster()"),
+    ("merge('Synthetic','SYNTHETIC_ARG')", "merge()"),
+    ("url('SYNTHETIC_ARG')", "url()"),
+    ("s3('SYNTHETIC_ARG')", "s3()"),
+    ("mysql('SYNTHETIC_ARG','Synthetic','A')", "mysql()"),
+    ("viewIfPermitted('SYNTHETIC_ARG')", "viewIfPermitted()"),
+    ("viewExplain('SYNTHETIC_ARG')", "viewExplain()"),
+    ("timeSeriesMetrics('SYNTHETIC_ARG')", "timeSeriesMetrics()"),
+    ("Synthetic.v(p=1)", "Synthetic.v()"),
+    ("v(p=1)", "v()"),
+])
+def test_table_function_rhs_rejected_without_echoing_arguments(source, label):
+    sql = f"SELECT 1 IN ({source})"
+    _, issue = declaration_lookup(parse_one_sql(sql), (), "synthetic")
+    assert issue is not None and issue.code == "undeclared_table"
+    assert label in issue.message
+    assert "SYNTHETIC_ARG" not in issue.message
+    assert "requires" not in issue.message
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT * FROM dictionary('Synthetic.K')",
+    "SELECT * FROM `dictionary`('Synthetic.K')",
+    "SELECT * FROM Synthetic.dictionary('Synthetic.K')",
+])
+def test_dictionary_table_function_cannot_be_authorized_as_fake_table(tmp_path, monkeypatch, sql):
+    runtime, key, kid, probes, runs = _runtime_with_real_guard(tmp_path, monkeypatch)
+    token = sign_token(key, kid, overrides={"requires": ["synthetic.dictionary", "Synthetic.dictionary"]})
+    result = runtime.execute(f"Amber {token}", AmberQueryRequest(sql=sql))
+    assert result["status"] == Status.VALIDATION_ERROR
+    assert result["issues"][0]["code"] == "undeclared_table"
+    assert "dictionary()" in result["issues"][0]["message"]
+    assert "requires" not in result["issues"][0]["message"]
+    assert not probes and not runs
+
+
+def test_missing_and_unresolved_sources_are_reported_separately():
+    sql = "SELECT dictGet(concat('Synthetic.', 'Hidden'),'v',1) FROM Synthetic.A"
+    _, issue = declaration_lookup(parse_one_sql(sql), (), "synthetic")
+    assert issue is not None
+    assert "Synthetic.A" in issue.message
+    assert "dictGet()" in issue.message
+    assert "requires" in issue.message
+    _, unresolved_only = declaration_lookup(parse_one_sql(sql), ("Synthetic.A",), "synthetic")
+    assert unresolved_only is not None
+    assert "dictGet()" in unresolved_only.message
+    assert "requires" not in unresolved_only.message
+    assert "Hidden" not in unresolved_only.message
