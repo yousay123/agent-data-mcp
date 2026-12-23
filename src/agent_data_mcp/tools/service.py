@@ -476,6 +476,8 @@ class DataMcpService:
         audit_context: AuditContext | None = None,
         repair_chain_id: str | None = None,
         execution_mode: str = EXECUTION_MODE_SINGLE,
+        *,
+        declared_tables: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         user_or_error = self._build_user_context(
             request_user_union_id=request_user_union_id,
@@ -538,7 +540,10 @@ class DataMcpService:
                 audit_context,
             )
             return chain_error
-        credential = self._resolve_validation_credential(user, datasource, audit_context)
+        credential = (
+            self._resolve_credential(user, datasource, for_catalog_probe=True, audit_context=audit_context)
+            if declared_tables is not None else self._resolve_validation_credential(user, datasource, audit_context)
+        )
         if isinstance(credential, dict):
             self._audit_query_plan_rejection(
                 user,
@@ -577,6 +582,7 @@ class DataMcpService:
             datasource,
             credential=credential,
             max_rows=self._query_max_rows(audit_context),
+            **({"declared_tables": declared_tables} if declared_tables is not None else {}),
         )
         audit_logger.emit(
             AuditEvent(
@@ -662,6 +668,7 @@ class DataMcpService:
         *,
         query_plan_id: str,
         permission_metadata_only: bool = False,
+        declared_tables: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         user_or_error = self._build_user_context(
             request_user_union_id=request_user_union_id,
@@ -759,6 +766,7 @@ class DataMcpService:
             request_user_tchouse_account,
             audit_context,
             plan_run.repair_chain_id,
+            **({"declared_tables": declared_tables} if declared_tables is not None else {}),
         )
         if (
             mapping_query is not None and response.get("status") == Status.SUCCESS
@@ -1475,6 +1483,8 @@ class DataMcpService:
         audit_context: AuditContext | None,
         repair_chain_id: str | None = None,
         result_max_rows: int | None = None,
+        *,
+        declared_tables: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         operation_started = datetime.now(UTC)
         credential = self._resolve_credential(user, datasource, audit_context=audit_context)
@@ -1490,6 +1500,8 @@ class DataMcpService:
                 None if result_max_rows is not None else self._query_max_rows(audit_context)
             ),
         }
+        if declared_tables is not None:
+            guard_kwargs["declared_tables"] = declared_tables
         if result_max_rows is not None:
             guard_kwargs["max_rows_ceiling"] = result_max_rows
             guard_kwargs["default_rows"] = result_max_rows

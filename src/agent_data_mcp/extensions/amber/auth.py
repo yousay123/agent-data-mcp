@@ -46,6 +46,7 @@ class AmberClaims:
     call_index: int
     call_count: int
     kid: str
+    requires: tuple[str, ...] | None = None
 
     @property
     def jti_ref(self) -> str:
@@ -177,6 +178,16 @@ class AmberTokenVerifier:
             raise AmberAuthError("token_expired")
         if expires_at <= issued_at or expires_at - issued_at > self.max_lifetime_seconds:
             raise AmberAuthError("invalid_token_lifetime")
+        requires = None
+        if "requires" in payload:
+            declared = payload["requires"]
+            if (
+                not isinstance(declared, list)
+                or len(declared) > 100
+                or any(not isinstance(name, str) or len(name) > 200 for name in declared)
+            ):
+                raise AmberAuthError("invalid_claim_requires")
+            requires = tuple(declared)
         return AmberClaims(
             issuer=issuer,
             audience=audience,
@@ -192,6 +203,7 @@ class AmberTokenVerifier:
             call_index=call_index,
             call_count=call_count,
             kid=kid,
+            requires=requires,
         )
 
 
