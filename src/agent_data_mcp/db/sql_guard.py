@@ -14,6 +14,9 @@ from agent_data_mcp.db.query_executor import (
     parse_clickhouse_jdbc_url,
 )
 from agent_data_mcp.db.sql_parser import parse_sql, tokenize_sql
+from agent_data_mcp.db.declared_tables import (
+    NUMERIC_TABLE_FUNCTIONS, declaration_issue, declaration_lookup,
+)
 from agent_data_mcp.db.validation_message import mask_validation_message
 from agent_data_mcp.metadata.catalog import (
     MetadataAccessDenied,
@@ -129,11 +132,6 @@ def _sql_error_identifiers(message: str, error_name: str | None, sql: str | None
     return result or None
 
 
-# Only these built-in table functions generate numbers without reading a source.
-NUMERIC_TABLE_FUNCTIONS = frozenset({
-    "numbers", "numbers_mt", "zeros", "zeros_mt", "generateseries", "generate_series",
-})
-
 # Only the terminal engine trailer is metadata. Earlier lines and parentheses
 # may be values emitted by SQL; never promote them into structural fields.
 CLICKHOUSE_ERROR_NAME_PATTERN = re.compile(
@@ -207,6 +205,8 @@ class SqlGuard:
         max_rows: int | None = None,
         max_rows_ceiling: int | None = None,
         default_rows: int | None = None,
+        *,
+        declared_tables: tuple[str, ...] | None = None,
     ) -> SqlValidationResult:
         issues: list[ValidationIssue] = []
         service_ceiling = max_rows_ceiling or self.settings.max_rows
@@ -224,6 +224,16 @@ class SqlGuard:
                 )
             )
             return self._finish(datasource, None, [], [], issues)
+
+        if declared_tables is not None:
+            issue = declaration_issue(declared_tables)
+            if issue is None and self.dialect != "clickhouse":
+                issue = ValidationIssue(
+                    code="undeclared_table", severity="error",
+                    message="应用 requires 当前仅支持 ClickHouse 数据源",
+                )
+            if issue is not None:
+                return self._finish(datasource, None, [], [], [issue])
 
         if len(sql.encode("utf-8")) > self.settings.max_sql_bytes:
             issues.append(
@@ -258,6 +268,10 @@ class SqlGuard:
             return self._finish(datasource, None, [], [], issues)
 
         expression = expressions[0]
+        if expression is None:
+            return self._finish(datasource, None, [], [], [
+                ValidationIssue(code="parse_error", severity="error", message="SQL 解析失败"),
+            ])
         if _has_query_settings_clause(expression, sql):
             issues.append(
                 ValidationIssue(
@@ -267,6 +281,19 @@ class SqlGuard:
                 )
             )
             return self._finish(datasource, None, [], [], issues)
+
+        declared_references: list[str] | None = None
+        default_database = None
+        if declared_tables is not None:
+            if isinstance(credential, CredentialRef):
+                try:
+                    default_database = parse_clickhouse_jdbc_url(credential.jdbc_url).database
+                except ValueError:
+                    pass
+            declared_references, issue = declaration_lookup(expression, declared_tables, default_database)
+            if issue is not None:
+                # Do not send the user's SQL to the query-access probe or execute it.
+                return self._finish(datasource, None, declared_references, [], [issue])
 
         if self._is_show_command(expression):
             if not _is_allowed_show_command(expression):
@@ -280,7 +307,7 @@ class SqlGuard:
                         ),
                     )
                 )
-            return self._finish(datasource, self._normalize_sql(expression), [], [], issues)
+            return self._finish(datasource, self._normalize_sql(expression), declared_references or [], [], issues)
 
         if not isinstance(expression, exp.Select) and not expression.find(exp.Select):
             issues.append(
@@ -307,6 +334,8 @@ class SqlGuard:
         columns = sorted({column.name for column in expression.find_all(exp.Column) if column.name})
         tables, table_function_issues = _query_tables(expression, self.dialect)
         issues.extend(table_function_issues)
+        if declared_references is not None:
+            tables = declared_references
         if isinstance(credential, DlcPrincipalRef):
             for table in expression.find_all(exp.Table):
                 catalog = table.catalog
@@ -319,7 +348,8 @@ class SqlGuard:
                             suggested_action=f"仅使用已配置目录 {credential.catalog}",
                         )
                     )
-        restricted_access_tables = sorted(set(tables) & RESTRICTED_ACCESS_SYSTEM_TABLES)
+        access_tables = {name.lower() for name in tables}
+        restricted_access_tables = sorted(access_tables & RESTRICTED_ACCESS_SYSTEM_TABLES)
         if restricted_access_tables:
             issues.append(
                 ValidationIssue(
@@ -331,7 +361,7 @@ class SqlGuard:
                     ),
                 )
             )
-        if "system.users" in tables:
+        if "system.users" in access_tables:
             restricted_columns = sorted(set(columns) - SYSTEM_USERS_ALLOWED_COLUMNS)
             unsafe_projection = _has_unsafe_system_users_projection(expression)
             if unsafe_projection or restricted_columns:
@@ -379,7 +409,10 @@ class SqlGuard:
             )
 
         if self.settings.require_partition_filter:
-            issues.extend(self._partition_issues(expression, datasource, tables, table_metas))
+            issues.extend(self._partition_issues(
+                expression, datasource, tables, table_metas,
+                declared=declared_references is not None, default_database=default_database,
+            ))
 
         if max_rows or max_rows_ceiling:
             effective_default_rows = min(
@@ -536,6 +569,9 @@ class SqlGuard:
         datasource: str,
         tables: list[str],
         table_metas: dict[str, TableMeta],
+        *,
+        declared: bool = False,
+        default_database: str | None = None,
     ) -> list[ValidationIssue]:
         issues: list[ValidationIssue] = []
         for table_name in tables:
@@ -544,7 +580,9 @@ class SqlGuard:
                 continue
             table_nodes = [
                 node for node in expression.find_all(exp.Table)
-                if _table_name(node) == table_name
+                if (
+                    f"{node.db or default_database}.{node.name}" if declared else _table_name(node)
+                ) == table_name
             ]
             if not table_nodes or not all(
                 _table_has_partition_predicate(node, table.partition_fields)

@@ -42,6 +42,16 @@ Data MCP 的只读 SQL guard、本人账号解析、权限探测和查询链路�
 | `iat` / `exp` | 短时凭证；默认最大寿命 300 秒，时钟偏差默认 30 秒 |
 | `jti` | 每张凭证独立；Data MCP 持久化后仅允许消费一次 |
 | `call_index` / `call_count` | 严格整数，`call_count ≥ 1`，`1 ≤ call_index ≤ call_count`；调用预算由 Amber 审核并签发，Data MCP 不另设次数上限 |
+| `requires` | 可选的已签名字符串数组，最多 100 项、每项最多 200 字符；声明表名使用区分大小写的 `库名.表名` |
+
+### 应用表声明
+
+- 老凭证没有 `requires` 字段时保持已有校验和执行行为。
+- `requires: []` 表示不允许访问任何业务表；非空数组示例为 `["synthetic_db.orders", "synthetic_db.shops"]`。表名两段均使用字母、数字、下划线或 `$`，不带 SQL 引号或通配符。
+- 仅校验经过签名的声明，请求体不能覆盖它。错误的 claim 类型或超出长度上限返回 HTTP 401；非法表名格式返回 HTTP 200，`status=validation_error`、`issues[].code=invalid_declared_table`。
+- 声明校验适用于 ClickHouse；带声明的其他数据源请求拒绝。未写库名的表按当前查询凭证的连接库补齐，名称比较区分大小写。CTE 作用域、IN 表引用和静态字典/Join 表查找均参与检查。字典名须显式带库名，无法确定的来源（例如动态字典名、未知表函数、IN 右侧无法确认是标量还是表函数的单个调用）拒绝。
+- `system`、`information_schema`（含 `INFORMATION_SCHEMA`）及纯数字生成表函数免声明，原有 SQL guard、账号和引擎权限检查继续执行。视图及字典按 SQL 引用的逻辑名核对，底层权限由引擎执行。
+- 数据库预检之前及结果查询执行之前均核对声明，遗漏的表或无法确定的来源返回 HTTP 200、`status=validation_error`、`issues[].code=undeclared_table`。错误会列出所有已识别的未声明表，提示补齐应用声明；拒绝同样写入 Amber 审计表。
 
 Data MCP 不要求 token 按序消费，也不要求全部用完；每张 token 各自最多使用一次。
 同一请求中先持久化消费 `jti` 和审计记录，再执行 validate→run。SQL 原文在两步间

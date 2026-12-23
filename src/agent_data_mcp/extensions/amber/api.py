@@ -17,6 +17,8 @@ from agent_data_mcp.extensions.amber.auth import (
     AmberTokenVerifier,
 )
 from agent_data_mcp.config import Settings, get_settings
+from agent_data_mcp.db.declared_tables import declaration_issue
+from agent_data_mcp.models.contracts import SqlValidationResult, Status, ValidationIssue
 from agent_data_mcp.dependencies import build_container
 from agent_data_mcp.tools.service import DataMcpService
 
@@ -66,6 +68,21 @@ class AmberRuntime:
         audit_context = self._audit_context(claims)
         try:
             self._enforce_channel_policy(claims)
+            declaration_kwargs = {}
+            if claims.requires is not None:
+                issue = declaration_issue(claims.requires)
+                if issue is None and request.datasource != "tchouse-c":
+                    issue = ValidationIssue(
+                        code="undeclared_table", severity="error",
+                        message="应用 requires 当前仅支持 ClickHouse 数据源",
+                    )
+                if issue is not None:
+                    result = SqlValidationResult(
+                        status=Status.VALIDATION_ERROR, datasource=request.datasource, issues=[issue],
+                    ).model_dump()
+                    self.state.finish(audit_id, status="validation_error", error_code=issue.code)
+                    return {**result, "result_class": "policy_error", "amber_audit_id": audit_id}
+                declaration_kwargs["declared_tables"] = claims.requires
             validation = self.service.validate_sql_for_user(
                 claims.subject,
                 None,
@@ -75,6 +92,7 @@ class AmberRuntime:
                 None,
                 audit_context=audit_context,
                 execution_mode="single",
+                **declaration_kwargs,
             )
             query_plan_id = validation.get("query_plan_id")
             if not isinstance(query_plan_id, str) or not query_plan_id:
@@ -93,6 +111,7 @@ class AmberRuntime:
                 None,
                 audit_context=audit_context,
                 query_plan_id=query_plan_id,
+                **declaration_kwargs,
             )
             if claims.channel.endswith(".trial"):
                 result = {
