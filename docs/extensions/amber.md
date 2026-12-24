@@ -4,7 +4,7 @@ Amber is an optional extension. Install with `pip install 'agent-data-mcp[amber]
 
 ## 范围
 
-第一期只开放 `POST /amber/query`，请求体固定为：
+查询入口为 `POST /amber/query`，请求体固定为：
 
 ```json
 {"sql":"SELECT ...","datasource":"tchouse-c"}
@@ -18,7 +18,7 @@ Data MCP 的只读 SQL guard、本人账号解析、权限探测和查询链路�
 ## 进程与信任边界
 
 - `agent-data-amber-api` 是独立进程，只绑定 `127.0.0.1`，只挂载
-  `/health` 和 `/amber/query`。
+  `/health`、`/amber/query` 和默认关闭的 `/amber/table-access`。
 - 原 Data MCP API 继续使用私有 Unix Socket；不得把内部 token 交给 Amber，也不得
   让 Amber 脚本访问 `/agent/*`。
 - Amber 公钥必须由部署方离线导出，通过受控部署记录交付并按 `kid` 核对。Data MCP
@@ -80,6 +80,44 @@ run 的多张调用凭证只计一次。所有
 hex 或二进制。密钥不能提交到 Git，也不能
 放进 Amber 脚本、模型上下文或普通日志。密钥轮换和审计解密访问须通过部署/安全
 流程另行留痕。
+
+## Amber 审批的表权限核对
+
+`POST /amber/table-access` 位于同一回环进程。配置不同于查数入口的
+`DATA_MCP_AMBER_ACCESS_AUDIENCE` 才启用。Amber 服务端用同一固定公钥链路签发此
+受众的独立短期凭证，`channel` 必须为 `schedule`，`sub` 必须位于私有
+`DATA_MCP_ACCESS_AUDIT_ALLOWED_UNION_IDS`。应用查数凭证与审批核对凭证不可混用。
+每个请求消耗一个调度额度，重复的 JTI 会被拒绝。
+
+请求只接受两组非空数组，每组最多 50 项。按大小写精确匹配 `库名.表名`。
+合成请求示例：
+
+```json
+{"people":["on_sample_approver"],"tables":["demo.orders"]}
+```
+
+响应为 `status`、`scope=configured_cluster`、`amber_audit_id` 和以 union_id
+为键的 `people`。可解析账号时，该人的结果含 `account` 和以表名为键的
+`tables`。每张表返回 `access` 和 `missing`，空列表用于 `granted` 和 `unknown`。
+`missing` 仅表示节点一致确认的整表 SELECT 权限缺失，可包含 Distributed 表的底层表。
+默认角色的继承链、直接授权、回收和部分列均参与判断。未找到表、解析不了
+Distributed 目标、节点权限不同或检查失败时返回 `unknown`。该结论是授权元数据核对，
+实际执行仍使用对应用户权限，行策略等执行约束独立生效。
+
+人员用查询入口同一份 TChouse-D 参数化映射实时解析，权限查询使用签名调用人自己的
+ClickHouse 账号。映射无记录为 `no_account`，匹配到两行及以上为
+`ambiguous_account`；映射后端或配置不可用为 `account_lookup_unavailable`。
+部署前核对映射 SQL 会返回全部匹配行，不能用 `LIMIT 1`、分页或聚合藏掉歧义；
+带行数或偏移限制的模板无法用于审批核对。普通查数保持现有查找行为。
+查询范围限于权限和表结构元数据。响应与审计均不保存查询凭证或密码。
+
+`DATA_MCP_ACCESS_AUDIT_CLUSTER_NODES` 必须列出完整目标集群，使用真实单节点 HTTP(S)
+入口。两台节点都要通过原有主机、拓扑、调用人身份、版本、元数据结构和可见性核对。
+未配置、缺节点、切错节点或权限元数据不可见时都无法给出集群结论。详见
+[权限元数据部署说明](../dual-model-deployment.md)。
+查询请求的人和表用原有审计密钥加密保存在独立的 `amber_table_access_audit` 表，
+以 `amber_audit_id` 对应拒绝、结果不确定或成功记录。审批只将 `granted`
+视为表权限已开通。
 
 ## 配置与启动
 

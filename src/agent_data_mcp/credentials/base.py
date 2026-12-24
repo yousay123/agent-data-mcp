@@ -11,6 +11,10 @@ class CredentialMappingUnavailable(CredentialResolutionError):
     """The verified user has no credential mapping for the requested datasource."""
 
 
+class CredentialMappingAmbiguous(CredentialResolutionError):
+    """More than one live mapping row matched the verified user."""
+
+
 class CredentialConfigurationMissing(CredentialResolutionError):
     """The service is missing configuration required to resolve a credential."""
 

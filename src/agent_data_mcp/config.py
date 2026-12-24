@@ -138,6 +138,7 @@ class Settings(BaseSettings):
     )
     amber_issuer: str = Field(default="amber", alias="DATA_MCP_AMBER_ISSUER")
     amber_audience: str = Field(default="data-mcp", alias="DATA_MCP_AMBER_AUDIENCE")
+    amber_access_audience: str | None = Field(default=None, alias="DATA_MCP_AMBER_ACCESS_AUDIENCE")
     amber_trust_domain: str | None = Field(
         default=None, alias="DATA_MCP_AMBER_TRUST_DOMAIN"
     )

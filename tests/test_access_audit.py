@@ -1289,7 +1289,7 @@ class SyntheticCluster:
                 records = snapshot["users"]
             elif "system.tables" in sql:
                 records = snapshot["tables"]
-                if "engine = 'Distributed'" in sql:
+                if "WHERE engine = 'Distributed'" in sql:
                     records = [row for row in records if row["engine"] == "Distributed"]
                 if "(database, name) IN (" in sql:
                     pairs = set(re.findall(r"\('([^']+)', '([^']+)'\)", sql))
@@ -1630,3 +1630,74 @@ def test_compacted_resource_audit_preserves_record_count_in_audit_log(monkeypatc
     event = next(event for event in events if event.event_type == "ck_access_resources_by_subject")
     assert event.detail["result_count"] == expected_count
     assert event.detail["node_result_count"] == expected_count
+
+
+def _table_access_cluster():
+    fixture = SyntheticCluster()
+    for node in fixture.snapshots.values():
+        node["tables"][0]["engine_full"] = "Distributed(sample_cluster, `demo`, 'warehouse_part', rand())"
+        node["tables"][1]["name"] = "warehouse_part"
+    return fixture
+
+
+def test_amber_table_access_counts_only_direct_or_default_role_closure():
+    fixture = _table_access_cluster()
+    for node in fixture.snapshots.values():
+        node["grants"].append(_grant("warehouse_part", role="nested"))
+        node["role_grants"].append({
+            **node["role_grants"][0],
+            "user_name": None, "role_name": "role_reader", "granted_role_name": "nested",
+            "granted_role_is_default": 0,
+        })
+
+    def access():
+        return fixture.auditor().table_access(accounts=["reader"], tables=["demo.orders"])["reader"]["demo.orders"]
+
+    assert access() == {"access": "granted", "missing": []}
+    for node in fixture.snapshots.values():
+        node["role_grants"][0]["granted_role_is_default"] = 0
+        node["grants"].append(_grant("orders", user="reader", role=None))
+    assert access() == {"access": "missing", "missing": ["demo.warehouse_part"]}
+    for node in fixture.snapshots.values():
+        node["grants"].append({**_grant("warehouse_part", user="reader", role=None), "column": "id"})
+    assert access() == {"access": "missing", "missing": ["demo.warehouse_part"]}
+    for node in fixture.snapshots.values():
+        node["role_grants"][0]["granted_role_is_default"] = 1
+        node["grants"].append({**_grant("warehouse_part", role="nested", revoke=1), "column": "restricted"})
+    assert access() == {"access": "missing", "missing": ["demo.warehouse_part"]}
+
+
+@pytest.mark.parametrize("anomaly", ["missing", "target", "privileges", "partial_columns", "node_error", "foreign_cluster", "no_config"])
+def test_amber_table_access_marks_incomplete_cluster_observations_unknown(anomaly):
+    fixture = _table_access_cluster()
+    for node in fixture.snapshots.values():
+        node["grants"].append(_grant("warehouse_part"))
+    peer = fixture.snapshots[NODE_IDS[1]]
+    if anomaly == "missing":
+        peer["tables"].pop()
+    elif anomaly == "target":
+        peer["tables"][0]["engine_full"] = "Distributed('sample_cluster', 'demo', 'other_part')"
+        peer["tables"].append(_table("other_part"))
+    elif anomaly == "privileges":
+        peer["grants"].pop()
+    elif anomaly == "partial_columns":
+        for index, node in enumerate(fixture.snapshots.values()):
+            node["grants"][-1]["column"] = f"column_{index}"
+    elif anomaly == "node_error":
+        def modify(node, sql, payload):
+            if node == NODE_IDS[1] and "system.tables AS catalog" in sql:
+                raise TimeoutError("synthetic")
+            return payload
+        fixture.modify = modify
+    elif anomaly == "foreign_cluster":
+        for node in fixture.snapshots.values():
+            node["tables"][0]["engine_full"] = "Distributed('other_cluster', 'demo', 'warehouse_part')"
+    auditor = fixture.auditor() if anomaly != "no_config" else AccessInspectionAuditor(
+        Settings(DATA_MCP_ACCESS_AUDIT_CLUSTER_NODES=""), ENTRY, fixture.fetch,
+    )
+    result = auditor.table_access(accounts=["reader"], tables=["demo.orders", "demo.absent"])
+    assert result["reader"] == {
+        name: {"access": "unknown", "missing": []} for name in ("demo.orders", "demo.absent")
+    }
+    if anomaly == "no_config":
+        assert fixture.calls == []

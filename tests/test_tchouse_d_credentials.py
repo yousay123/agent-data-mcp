@@ -521,3 +521,43 @@ def test_programming_error_becomes_structured_non_retryable(monkeypatch) -> None
     assert raised.value.retryable is False
     # Not a connection failure: no retry and no fallback to the old mapping.
     assert len(calls) == 2
+
+
+def test_unique_audit_mapping_detects_multiple_rows_without_changing_normal_resolution(monkeypatch):
+    import pymysql
+
+    from agent_data_mcp.credentials.base import CredentialMappingAmbiguous
+
+    def connect(**kwargs):
+        from contextlib import nullcontext
+
+        class MappingCursor:
+            def execute(self, sql, params):
+                assert params == ("on_test",)
+                self.rows = iter([
+                    {"account": "sample_first", "pwd": "synthetic-first"},
+                    {"account": "sample_second", "pwd": "synthetic-second"},
+                ])
+
+            def fetchone(self):
+                return next(self.rows, None)
+
+        class Connection:
+            def cursor(self):
+                return nullcontext(MappingCursor())
+
+            def close(self):
+                pass
+
+        return Connection()
+
+    monkeypatch.setattr(pymysql, "connect", connect)
+    settings = _resolver_settings()
+    user = UserContext(union_id="on_test")
+    with pytest.raises(CredentialConfigurationMissing, match="ambiguous_mapping_cannot_be_checked"):
+        TChouseDCredentialResolver(settings).resolve_unique(user)
+    settings.tchouse_d_credential_sql = TCHOUSE_D_CREDENTIAL_SQL.removesuffix(" LIMIT 1")
+    resolver = TChouseDCredentialResolver(settings)
+    with pytest.raises(CredentialMappingAmbiguous, match="ambiguous_account"):
+        resolver.resolve_unique(user)
+    assert resolver.resolve(user).tchouse_account == "sample_first"

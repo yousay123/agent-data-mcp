@@ -12,8 +12,9 @@ from typing import Any
 
 from sqlglot import exp
 
-from agent_data_mcp.access_audit_cluster import AuditCluster
+from agent_data_mcp.access_audit_cluster import AuditCluster, AuditNode
 from agent_data_mcp.config import Settings
+from agent_data_mcp.db.declared_tables import is_qualified_table_name
 from agent_data_mcp.db.sql_parser import parse_one_sql
 from agent_data_mcp.db.query_executor import (
     ClickHouseJdbcTarget,
@@ -311,6 +312,98 @@ class AccessInspectionAuditor:
             target_accounts=accounts,
             target_roles=roles,
         )
+
+    def table_access(
+        self, *, accounts: list[str], tables: list[str]
+    ) -> dict[str, dict[str, dict[str, Any]]]:
+        """Default-role, full-table SELECT for explicit accounts and tables on every node."""
+        accounts = list(dict.fromkeys(accounts))
+        tables = list(dict.fromkeys(tables))
+        if not 1 <= len(accounts) <= 50 or not 1 <= len(tables) <= _INSPECTION_TABLE_LIMIT:
+            raise ValueError("invalid_table_access_scope")
+        if not all(is_qualified_table_name(table) for table in tables):
+            raise ValueError("invalid_table_access_scope")
+        unknown = {table: {"access": "unknown", "missing": []} for table in tables}
+        results = {account: dict(unknown) for account in accounts}
+        if not self.settings.access_audit_cluster_nodes.strip():
+            return results
+        snapshots, _, context = self._cluster_snapshots()
+        if snapshots is None or context is None:
+            return results
+        cluster, topology = context
+
+        dependencies: dict[str, list[tuple[tuple[str, str], ...] | None]] = {
+            table: [] for table in tables
+        }
+        try:
+            for node in cluster.nodes.values():
+                catalog = self._table_access_catalog(tables, cluster, node)
+                for table in tables:
+                    dependencies[table].append(_table_access_chain(table, catalog, cluster.name))
+                cluster.assert_topology(self._query, topology, node)
+            cluster.assert_topology(self._query, topology)
+        except (RuntimeError, TypeError, ValueError, OSError, KeyError):
+            return results
+
+        for account in accounts:
+            try:
+                evidence = [
+                    _default_select_evidence(snapshot, account) for snapshot in snapshots.values()
+                ]
+            except (RuntimeError, TypeError, ValueError, KeyError):
+                continue
+            for table, observed in dependencies.items():
+                chain = observed[0]
+                if chain is None or any(other != chain for other in observed):
+                    continue
+                names = [name for name, _engine in chain]
+                decisions = [_node_table_access(grants, names) for grants in evidence]
+                baseline = decisions[0]
+                if all(other == baseline for other in decisions):
+                    missing = [name for name, rights in baseline.items() if rights[0] != "full_table"]
+                    results[account][table] = {
+                        "access": "missing" if missing else "granted",
+                        "missing": missing,
+                    }
+        return results
+
+    def _table_access_catalog(
+        self, tables: list[str], cluster: AuditCluster, node: AuditNode
+    ) -> dict[str, dict[str, Any]]:
+        catalog: dict[str, dict[str, Any]] = {}
+        visited: set[str] = set()
+        pending = set(tables)
+        # Distributed chains are unusual. Unresolved targets and cycles are
+        # classified as unknown, including chains beyond this bounded lookup.
+        for _ in range(4):
+            if not pending:
+                break
+            resources = ", ".join(
+                f"('{database}', '{name}')" for database, name in
+                (table.split(".", 1) for table in sorted(pending))
+            )
+            rows = cluster.query_rows(
+                self._query, node,
+                "SELECT database, name, engine, "
+                "if(engine = 'Distributed', catalog.engine_full, '') AS engine_full "
+                "FROM system.tables AS catalog "
+                f"WHERE (database, name) IN ({resources}) ORDER BY database, name",
+                _SYSTEM_TABLES_PROJECTION,
+            )
+            for row in rows:
+                if not all(isinstance(row[key], str) and row[key] for key in ("database", "name", "engine")):
+                    raise RuntimeError("cluster_metadata_response_invalid")
+                key = f"{row['database']}.{row['name']}"
+                if key not in pending or key in catalog or not isinstance(row["engine_full"], str):
+                    raise RuntimeError("cluster_metadata_response_invalid")
+                catalog[key] = row
+            visited.update(pending)
+            pending = {
+                target for row in rows
+                if (target := _table_access_target(row, cluster.name)) is not None
+                and target not in visited
+            }
+        return catalog
 
     def _table_metadata_snapshots(
         self, resources: list[tuple[str, str]], cluster: ClusterContext | None,
@@ -1087,8 +1180,70 @@ def _role_membership_records(
     return records
 
 
+def _default_select_evidence(snapshot: AccessSnapshot, account: str) -> list[dict[str, Any]]:
+    if sum(row.get("name") == account for row in snapshot["system.users"]) != 1:
+        raise RuntimeError("account_not_verified_on_node")
+    evidence = [
+        item for item in _effective_grant_evidence(snapshot, "account", account, default_only=True)
+        if item["grant"].get("access_type") in _SELECT_ACCESS_TYPES
+    ]
+    for item in evidence:
+        _validate_grant_shape(item, "account", account)
+    return evidence
+
+
+def _node_table_access(
+    evidence: list[dict[str, Any]], tables: list[str]
+) -> dict[str, tuple[str, list[str], list[str]]]:
+    result = {}
+    for qualified in tables:
+        database, table = qualified.split(".", 1)
+        grants = [
+            item for item in evidence if _grant_matches_table(item["grant"], database, table)
+        ]
+        rights = _table_permission(grants)
+        result[qualified] = (
+            rights["permission_class"], rights["granted_columns"], rights["excluded_columns"],
+        )
+    return result
+
+
+def _table_access_target(row: dict[str, Any], cluster: str) -> str | None:
+    if row["engine"] != "Distributed":
+        return None
+    args = _distributed_arguments(row["engine_full"])
+    if len(args) < 3 or not all(
+        (isinstance(arg, exp.Literal) and arg.is_string)
+        or (isinstance(arg, exp.Column) and not arg.table)
+        for arg in args[:3]
+    ):
+        return None
+    name = f"{args[1].name}.{args[2].name}"
+    if args[0].name != cluster or not is_qualified_table_name(name):
+        return None
+    return name
+
+
+def _table_access_chain(
+    root: str, catalog: dict[str, dict[str, Any]], cluster: str
+) -> tuple[tuple[str, str], ...] | None:
+    chain = []
+    seen = set()
+    target = root
+    while target in catalog and target not in seen:
+        row = catalog[target]
+        chain.append((target, row["engine"]))
+        seen.add(target)
+        if row["engine"] != "Distributed":
+            return tuple(chain)
+        target = _table_access_target(row, cluster)
+        if target is None:
+            break
+    return None
+
+
 def _effective_grant_evidence(
-    snapshot: dict[str, list[dict[str, Any]]], subject_type: str, subject_name: str
+    snapshot: AccessSnapshot, subject_type: str, subject_name: str, *, default_only: bool = False
 ) -> list[dict[str, Any]]:
     principals: list[dict[str, Any]] = [
         {
@@ -1098,7 +1253,9 @@ def _effective_grant_evidence(
             "active_by_default": None,
         }
     ]
-    principals.extend(_reachable_roles(snapshot["system.role_grants"], subject_type, subject_name))
+    principals.extend(
+        _reachable_roles(snapshot["system.role_grants"], subject_type, subject_name, default_only=default_only)
+    )
     evidence: list[dict[str, Any]] = []
     for principal in principals:
         for grant in snapshot["system.grants"]:
@@ -1124,7 +1281,7 @@ def _effective_grant_evidence(
 
 
 def _reachable_roles(
-    role_grants: list[dict[str, Any]], subject_type: str, subject_name: str
+    role_grants: list[dict[str, Any]], subject_type: str, subject_name: str, *, default_only: bool = False
 ) -> list[dict[str, Any]]:
     queue: deque[tuple[str, list[str], bool | None]] = deque()
     for row in role_grants:
@@ -1133,12 +1290,16 @@ def _reachable_roles(
         )
         granted = row.get("granted_role_name")
         if source_matches and granted:
+            is_default = row.get("granted_role_is_default")
+            if default_only and is_default not in (0, 1, "0", "1"):
+                raise RuntimeError("unknown_default_role")
             active = (
-                bool(int(row.get("granted_role_is_default") or 0))
+                bool(int(is_default or 0))
                 if subject_type == "account"
                 else None
             )
-            queue.append((str(granted), [str(granted)], active))
+            if not default_only or active is True:
+                queue.append((str(granted), [str(granted)], active))
 
     discovered: dict[tuple[str, tuple[str, ...]], dict[str, Any]] = {}
     traversed = 0
@@ -1295,14 +1456,18 @@ def _resource_classifications(
     )
 
 
-def _parse_distributed_target(engine_full: str) -> tuple[str, str] | None:
+def _distributed_arguments(engine_full: str) -> list[exp.Expression]:
     try:
         expression = parse_one_sql(f"SELECT {engine_full}", "clickhouse").expressions[0]
     except Exception:  # noqa: BLE001 - unsupported macro/expression is intentionally unclassified
-        return None
+        return []
     if not isinstance(expression, exp.Anonymous) or str(expression.this).lower() != "distributed":
-        return None
-    arguments = expression.expressions
+        return []
+    return expression.expressions
+
+
+def _parse_distributed_target(engine_full: str) -> tuple[str, str] | None:
+    arguments = _distributed_arguments(engine_full)
     if len(arguments) < 3 or not all(isinstance(value, exp.Literal) for value in arguments[1:3]):
         return None
     return (str(arguments[1].this), str(arguments[2].this))

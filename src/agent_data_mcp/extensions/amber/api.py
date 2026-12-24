@@ -17,6 +17,10 @@ from agent_data_mcp.extensions.amber.auth import (
     AmberTokenVerifier,
 )
 from agent_data_mcp.config import Settings, get_settings
+from agent_data_mcp.extensions.amber.table_access import (
+    AmberTableAccessRequest,
+    inspect_table_access,
+)
 from agent_data_mcp.db.declared_tables import declaration_issue
 from agent_data_mcp.models.contracts import SqlValidationResult, Status, ValidationIssue
 from agent_data_mcp.dependencies import build_container
@@ -55,6 +59,23 @@ class AmberRuntime:
             audience=settings.amber_audience,
             clock_skew_seconds=settings.amber_clock_skew_seconds,
             max_lifetime_seconds=settings.amber_max_token_lifetime_seconds,
+        )
+        access_audience = (settings.amber_access_audience or "").strip()
+        if access_audience and access_audience == settings.amber_audience:
+            raise AmberAuthError("amber_access_audience_must_differ")
+        self.access_verifier = (
+            AmberTokenVerifier(
+                settings.amber_jwks_file,
+                issuer=settings.amber_issuer,
+                audience=access_audience,
+                clock_skew_seconds=settings.amber_clock_skew_seconds,
+                max_lifetime_seconds=settings.amber_max_token_lifetime_seconds,
+            )
+            if access_audience else None
+        )
+        self.access_subjects = frozenset(
+            subject.strip() for subject in settings.access_audit_allowed_union_ids.split(",")
+            if subject.strip()
         )
         self.state = AmberStateStore(
             settings.amber_state_db,
@@ -134,13 +155,44 @@ class AmberRuntime:
             self.state.finish(audit_id, status="error", error_code="unhandled_exception")
             raise
 
-    def _authenticate(self, authorization: str | None) -> AmberClaims:
+    def table_access(
+        self, authorization: str | None, request: AmberTableAccessRequest
+    ) -> dict[str, Any]:
+        if self.access_verifier is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="amber_access_disabled")
+        claims = self._authenticate(authorization, self.access_verifier)
+        if claims.channel != "schedule" or claims.subject not in self.access_subjects:
+            raise AmberAuthError("amber_access_caller_not_allowed")
+        audit_id = self.state.record_table_access(claims, request.people, request.tables)
+        try:
+            self.state.consume_rate_limit(
+                claims, max_runs=self.settings.amber_schedule_max_runs_per_minute,
+                count_each_call=True,
+            )
+            people, incomplete = inspect_table_access(self.service.container, claims.subject, request)
+        except AmberRateLimitError as exc:
+            self.state.finish_table_access(audit_id, status="rejected", error_code=str(exc))
+            raise
+        except Exception:
+            self.state.finish_table_access(audit_id, status="error", error_code="unhandled_exception")
+            raise
+        self.state.finish_table_access(
+            audit_id, status="inconclusive" if incomplete else "success", error_code=incomplete,
+        )
+        return {
+            "status": "success", "scope": "configured_cluster", "amber_audit_id": audit_id,
+            "people": people,
+        }
+
+    def _authenticate(
+        self, authorization: str | None, verifier: AmberTokenVerifier | None = None
+    ) -> AmberClaims:
         if not authorization or not authorization.startswith("Amber "):
             raise AmberAuthError("missing_amber_authorization")
         token = authorization[len("Amber ") :].strip()
         if not token:
             raise AmberAuthError("missing_amber_authorization")
-        return self.verifier.verify(token)
+        return (verifier or self.verifier).verify(token)
 
     def _audit_context(self, claims: AmberClaims) -> dict[str, str | None]:
         channel = claims.channel.removesuffix(".trial")
@@ -225,6 +277,24 @@ def amber_query(
 ) -> dict[str, Any]:
     try:
         return runtime.execute(authorization, request)
+    except AmberReplayError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except AmberRateLimitError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)
+        ) from exc
+    except AmberAuthError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
+
+
+@amber_app.post("/amber/table-access")
+def amber_table_access(
+    request: AmberTableAccessRequest,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    runtime: AmberRuntime = Depends(get_amber_runtime),
+) -> dict[str, Any]:
+    try:
+        return runtime.table_access(authorization, request)
     except AmberReplayError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except AmberRateLimitError as exc:

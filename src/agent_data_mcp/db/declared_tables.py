@@ -45,13 +45,13 @@ _IN_FUNCTIONS = re.compile(r"(?:global)?(?:not|null){0,2}in(?:ignoreset)?", re.I
 _LOOKUP_FUNCTIONS = re.compile(r"(?:dict(?:get|has|isin)|joinget)", re.IGNORECASE)
 
 
-def _qualified_name(name: str) -> bool:
+def is_qualified_table_name(name: str) -> bool:
     parts = name.split(".")
     return len(name) <= 200 and len(parts) == 2 and all(_NAME.fullmatch(p) for p in parts)
 
 
 def declaration_issue(requires: tuple[str, ...]) -> ValidationIssue | None:
-    if any(not _qualified_name(name) for name in requires):
+    if any(not is_qualified_table_name(name) for name in requires):
         return ValidationIssue(
             code="invalid_declared_table",
             severity="error",
@@ -132,7 +132,7 @@ def declaration_lookup(
         if not database:
             database = default_database
         qualified = f"{database}.{name}" if database else ""
-        if not _NAME.fullmatch(name) or not _qualified_name(qualified):
+        if not _NAME.fullmatch(name) or not is_qualified_table_name(qualified):
             unresolved.add(_source_label(node))
             return
         tables.add(qualified)

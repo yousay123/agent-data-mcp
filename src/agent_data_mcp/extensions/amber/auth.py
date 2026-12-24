@@ -208,7 +208,7 @@ class AmberTokenVerifier:
 
 
 class AmberStateStore:
-    """Persistent replay protection and encrypted, restricted SQL audit storage."""
+    """Persistent replay protection and encrypted, restricted Amber audit storage."""
 
     def __init__(
         self,
@@ -240,6 +240,14 @@ class AmberStateStore:
                       datasource TEXT NOT NULL, sql_sha256 TEXT NOT NULL,
                       key_id TEXT NOT NULL, nonce BLOB NOT NULL, encrypted_sql BLOB NOT NULL,
                       status TEXT NOT NULL, error_code TEXT, row_count INTEGER
+                    );
+                    CREATE TABLE IF NOT EXISTS amber_table_access_audit (
+                      audit_id TEXT PRIMARY KEY, created_at INTEGER NOT NULL,
+                      union_id TEXT NOT NULL, command_id TEXT NOT NULL, revision TEXT NOT NULL,
+                      run_id TEXT NOT NULL, jti_ref TEXT NOT NULL, audience TEXT NOT NULL,
+                      channel TEXT NOT NULL, request_sha256 TEXT NOT NULL, key_id TEXT NOT NULL,
+                      nonce BLOB NOT NULL, encrypted_request BLOB NOT NULL,
+                      status TEXT NOT NULL, error_code TEXT
                     );
                     CREATE TABLE IF NOT EXISTS amber_schedule_runs (
                       subject TEXT NOT NULL, run_id TEXT NOT NULL,
@@ -294,45 +302,85 @@ class AmberStateStore:
         ).encode("utf-8")
         encrypted = AESGCM(self.audit_key).encrypt(nonce, sql.encode("utf-8"), aad)
         now = int(time.time())
-        with closing(self._connect()) as connection:
+        self._record_once(
+            claims, now,
+            """
+            INSERT INTO amber_sql_audit (
+              audit_id, created_at, union_id, command_id, revision, run_id,
+              jti_ref, channel, call_index, call_count, datasource, sql_sha256,
+              key_id, nonce, encrypted_sql, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'started')
+            """,
+            (
+                audit_id, now, claims.subject, claims.command, claims.revision, claims.run,
+                claims.jti_ref, claims.channel, claims.call_index, claims.call_count, datasource,
+                sql_digest, self.audit_key_id, nonce, encrypted,
+            ),
+        )
+        return audit_id
+
+    def record_table_access(
+        self, claims: AmberClaims, people: list[str], tables: list[str]
+    ) -> str:
+        audit_id = f"amber_audit_{secrets.token_hex(16)}"
+        payload = json.dumps({"people": people, "tables": tables}, separators=(",", ":")).encode()
+        digest = hashlib.sha256(payload).hexdigest()
+        aad = json.dumps(
+            {
+                "audit_id": audit_id,
+                "audience": claims.audience,
+                "union_id": claims.subject,
+                "command": claims.command,
+                "revision": claims.revision,
+                "run": claims.run,
+                "jti_ref": claims.jti_ref,
+                "request_sha256": digest,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+        nonce = os.urandom(12)
+        encrypted = AESGCM(self.audit_key).encrypt(nonce, payload, aad)
+        now = int(time.time())
+        self._record_once(
+            claims, now,
+            """
+            INSERT INTO amber_table_access_audit (
+              audit_id, created_at, union_id, command_id, revision, run_id,
+              jti_ref, audience, channel, request_sha256, key_id, nonce, encrypted_request, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'started')
+            """,
+            (
+                audit_id, now, claims.subject, claims.command, claims.revision, claims.run,
+                claims.jti_ref, claims.audience, claims.channel, digest, self.audit_key_id,
+                nonce, encrypted,
+            ),
+        )
+        return audit_id
+
+    def _record_once(
+        self, claims: AmberClaims, now: int, statement: str, parameters: tuple[Any, ...]
+    ) -> None:
+        with closing(self._connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("DELETE FROM amber_replay WHERE expires_at < ?", (now,))
             try:
-                connection.execute("BEGIN IMMEDIATE")
-                connection.execute("DELETE FROM amber_replay WHERE expires_at < ?", (now,))
                 connection.execute(
                     "INSERT INTO amber_replay (issuer, jti, expires_at) VALUES (?, ?, ?)",
                     (claims.issuer, claims.jti, claims.expires_at + self.replay_grace_seconds),
                 )
-                connection.execute(
-                    """
-                    INSERT INTO amber_sql_audit (
-                      audit_id, created_at, union_id, command_id, revision, run_id,
-                      jti_ref, channel, call_index, call_count, datasource, sql_sha256,
-                      key_id, nonce, encrypted_sql, status
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'started')
-                    """,
-                    (
-                        audit_id,
-                        now,
-                        claims.subject,
-                        claims.command,
-                        claims.revision,
-                        claims.run,
-                        claims.jti_ref,
-                        claims.channel,
-                        claims.call_index,
-                        claims.call_count,
-                        datasource,
-                        sql_digest,
-                        self.audit_key_id,
-                        nonce,
-                        encrypted,
-                    ),
-                )
-                connection.commit()
             except sqlite3.IntegrityError as exc:
-                connection.rollback()
                 raise AmberReplayError("amber_token_replayed") from exc
-        return audit_id
+            connection.execute(statement, parameters)
+
+    def finish_table_access(
+        self, audit_id: str, *, status: str, error_code: str | None = None
+    ) -> None:
+        with closing(self._connect()) as connection, connection:
+            connection.execute(
+                "UPDATE amber_table_access_audit SET status = ?, error_code = ? WHERE audit_id = ?",
+                (status, error_code, audit_id),
+            )
 
     def consume_rate_limit(
         self,
@@ -341,7 +389,9 @@ class AmberStateStore:
         max_runs: int,
         window_seconds: int = 60,
         now: int | None = None,
+        count_each_call: bool = False,
     ) -> None:
+        run_id = f"table-access:{claims.jti}" if count_each_call else claims.run
         current = int(time.time()) if now is None else now
         window_start = current - current % window_seconds
         with closing(self._connect()) as connection:
@@ -355,7 +405,7 @@ class AmberStateStore:
                 SELECT 1 FROM amber_schedule_runs
                 WHERE subject = ? AND run_id = ?
                 """,
-                (claims.subject, claims.run),
+                (claims.subject, run_id),
             ).fetchone()
             if row is not None:
                 connection.commit()
@@ -375,7 +425,7 @@ class AmberStateStore:
                 INSERT INTO amber_schedule_runs (subject, run_id, window_start)
                 VALUES (?, ?, ?)
                 """,
-                (claims.subject, claims.run, window_start),
+                (claims.subject, run_id, window_start),
             )
             connection.commit()
 

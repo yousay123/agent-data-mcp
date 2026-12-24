@@ -4,14 +4,19 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from urllib.parse import parse_qsl, quote_plus, urlencode, urlparse
 
+from sqlglot.errors import SqlglotError
+from sqlglot.tokens import TokenType
+
 from agent_data_mcp.config import Settings
 from agent_data_mcp.credentials.base import (
     CredentialBackendUnavailable,
     CredentialConfigurationMissing,
+    CredentialMappingAmbiguous,
     CredentialMappingUnavailable,
     CredentialResolver,
     UnsupportedCredentialDatasource,
 )
+from agent_data_mcp.db.sql_parser import tokenize_sql
 from agent_data_mcp.models.contracts import CredentialRef, UserContext
 
 
@@ -56,13 +61,28 @@ class TChouseDCredentialResolver(CredentialResolver):
         if datasource != "tchouse-c":
             raise UnsupportedCredentialDatasource(datasource)
 
+        return self._resolve_tchouse_c(user)
+
+    def resolve_unique(self, user: UserContext) -> CredentialRef:
+        """Audit must detect ambiguity and cannot rely on a cached mapping."""
+        return self._resolve_tchouse_c(user, unique=True)
+
+    def resolve_unique_account(self, user: UserContext) -> str:
+        """Return the target account name without constructing a connection credential."""
+        account, _, _ = self._mapping_for_user(user, unique=True)
+        return account
+
+    def _mapping_for_user(self, user: UserContext, *, unique: bool) -> MappingRow:
+        try:
+            return self._query_tchouse_c_account(user.union_id, unique=unique)
+        except LookupError as exc:
+            raise CredentialMappingUnavailable("tchouse-c") from exc
+
+    def _resolve_tchouse_c(self, user: UserContext, *, unique: bool = False) -> CredentialRef:
         tchouse_c_jdbc_base_url = self.settings.tchouse_c_jdbc_base_url
         if not tchouse_c_jdbc_base_url:
             raise ValueError("TCHOUSE_C_JDBC_BASE_URL is required")
-        try:
-            account, password, email = self._query_tchouse_c_account(user.union_id)
-        except LookupError as exc:
-            raise CredentialMappingUnavailable(datasource) from exc
+        account, password, email = self._mapping_for_user(user, unique=unique)
         jdbc_url = build_tchouse_c_jdbc_url(
             tchouse_c_jdbc_base_url,
             account,
@@ -100,7 +120,7 @@ class TChouseDCredentialResolver(CredentialResolver):
             engine="mysql",
         )
 
-    def _query_tchouse_c_account(self, union_id: str) -> tuple[str, str, str | None]:
+    def _query_tchouse_c_account(self, union_id: str, *, unique: bool = False) -> MappingRow:
         tchouse_d_jdbc_url = self.settings.tchouse_d_jdbc_url
         if not tchouse_d_jdbc_url:
             raise ValueError("TCHOUSE_D_JDBC_URL is required")
@@ -116,6 +136,16 @@ class TChouseDCredentialResolver(CredentialResolver):
         credential_sql = self.settings.tchouse_d_credential_sql
         if not credential_sql or not credential_sql.strip():
             raise CredentialConfigurationMissing("TCHOUSE_D_CREDENTIAL_SQL")
+        if unique:
+            try:
+                tokens = tokenize_sql(credential_sql, "mysql")
+            except SqlglotError:
+                raise CredentialConfigurationMissing("ambiguous_mapping_cannot_be_checked") from None
+            if any(
+                token.token_type in {TokenType.LIMIT, TokenType.OFFSET, TokenType.FETCH, TokenType.TOP}
+                for token in tokens
+            ):
+                raise CredentialConfigurationMissing("ambiguous_mapping_cannot_be_checked")
 
         try:
             import pymysql
@@ -128,14 +158,18 @@ class TChouseDCredentialResolver(CredentialResolver):
         if self.settings.tchouse_d_read_timeout_seconds is not None:
             connect_options["read_timeout"] = self.settings.tchouse_d_read_timeout_seconds
 
+        if unique:
+            # Audit is a live point-in-time check. Bound the read even when normal
+            # credential resolution has no explicit TChouse-D read timeout.
+            connect_options.setdefault("read_timeout", self.settings.query_timeout_seconds)
         attempts = self.settings.tchouse_d_connect_retries + 1
         started = time.monotonic()
-        lookup_seq = self._next_lookup_seq()
+        lookup_seq = self._next_lookup_seq() if not unique else 0
         for attempt in range(attempts):
             try:
                 row = self._fetch_mapping_row(
                     pymysql, target, username, password, credential_sql, union_id,
-                    connect_options,
+                    connect_options, unique=unique,
                 )
                 break
             except (pymysql.err.MySQLError, OSError) as exc:
@@ -143,7 +177,7 @@ class TChouseDCredentialResolver(CredentialResolver):
                 if transient and attempt + 1 < attempts:
                     time.sleep(self.settings.tchouse_d_retry_backoff_seconds * (attempt + 1))
                     continue
-                if transient:
+                if transient and not unique:
                     cached = self._fallback_get(union_id)
                     if cached is not None:
                         return cached
@@ -155,16 +189,19 @@ class TChouseDCredentialResolver(CredentialResolver):
                 ) from exc
 
         if not row:
-            self._fallback_record(union_id, lookup_seq, started, None)
+            if not unique:
+                self._fallback_record(union_id, lookup_seq, started, None)
             raise LookupError(f"No TChouse-C credential mapping found for union_id={union_id}")
 
         try:
             mapping = _mapping_from_row(row)
         except ValueError:
             # The live answer is unusable: forget any earlier mapping too.
-            self._fallback_record(union_id, lookup_seq, started, None)
+            if not unique:
+                self._fallback_record(union_id, lookup_seq, started, None)
             raise
-        self._fallback_record(union_id, lookup_seq, started, mapping)
+        if not unique:
+            self._fallback_record(union_id, lookup_seq, started, mapping)
         return mapping
 
     @staticmethod
@@ -176,6 +213,8 @@ class TChouseDCredentialResolver(CredentialResolver):
         credential_sql: str,
         union_id: str,
         connect_options: dict[str, object],
+        *,
+        unique: bool = False,
     ):
         connection = pymysql.connect(
             host=target.host,
@@ -189,7 +228,10 @@ class TChouseDCredentialResolver(CredentialResolver):
         try:
             with connection.cursor() as cursor:
                 cursor.execute(credential_sql, (union_id,))
-                return cursor.fetchone()
+                row = cursor.fetchone()
+                if unique and row is not None and cursor.fetchone() is not None:
+                    raise CredentialMappingAmbiguous("ambiguous_account")
+                return row
         finally:
             connection.close()
 
