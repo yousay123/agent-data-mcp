@@ -73,6 +73,7 @@ def validate_sql_for_user(
     repair_chain_id: str | None = None,
     execution_mode: Literal["single", "compare"] = "single",
     ctx: Context | None = None,
+    all_nodes: bool = False,
 ) -> dict[str, Any]:
     """Validate read-only SQL using the turn-snapshot identity injected by the agent host."""
     identity = _required_hidden_identity(ctx)
@@ -85,6 +86,7 @@ def validate_sql_for_user(
         audit_context=_audit_context(identity),
         repair_chain_id=repair_chain_id,
         execution_mode=execution_mode,
+        all_nodes=all_nodes,
     )
 
 
@@ -94,6 +96,7 @@ def run_query_for_user(
     query_plan_id: str,
     datasource: str = "tchouse-c",
     ctx: Context | None = None,
+    all_nodes: bool = False,
 ) -> dict[str, Any]:
     """Execute read-only SQL using the turn-snapshot identity injected by the agent host."""
     identity = _required_hidden_identity(ctx)
@@ -105,6 +108,7 @@ def run_query_for_user(
         datasource=datasource,
         query_plan_id=query_plan_id,
         audit_context=_audit_context(identity),
+        all_nodes=all_nodes,
     )
 
 

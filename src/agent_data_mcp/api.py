@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from agent_data_mcp import __version__
 from agent_data_mcp.config import get_settings
@@ -51,12 +51,17 @@ class AgentSqlRequestBase(BaseModel):
 
 
 class AgentSqlValidationRequest(AgentSqlRequestBase):
+    all_nodes: StrictBool = False
     repair_chain_id: str | None = None
     execution_mode: Literal["single", "compare"] = "single"
 
 
 class AgentSqlRequest(AgentSqlRequestBase):
     query_plan_id: str
+
+
+class AgentRunQueryRequest(AgentSqlRequest):
+    all_nodes: StrictBool = False
 
 
 class AgentExportRequest(AgentSqlRequest):
@@ -238,11 +243,12 @@ def agent_validate_sql(request: AgentSqlValidationRequest) -> dict[str, Any]:
         audit_context=request.audit_context(),
         repair_chain_id=request.repair_chain_id,
         execution_mode=request.execution_mode,
+        all_nodes=request.all_nodes,
     )
 
 
 @app.post("/agent/run-query", dependencies=[Depends(require_internal_http_auth)])
-def agent_run_query(request: AgentSqlRequest) -> dict[str, Any]:
+def agent_run_query(request: AgentRunQueryRequest) -> dict[str, Any]:
     return service.run_query_for_user(
         request.request_user_union_id,
         request.request_user_open_id,
@@ -252,6 +258,7 @@ def agent_run_query(request: AgentSqlRequest) -> dict[str, Any]:
         request.request_user_tchouse_account,
         audit_context=request.audit_context(),
         query_plan_id=request.query_plan_id,
+        all_nodes=request.all_nodes,
     )
 
 
@@ -328,7 +335,9 @@ def _audit_http_result(result: dict[str, Any], response: Response) -> dict[str, 
 
 
 @app.post("/agent/inspect-ck-subjects-by-table", dependencies=[Depends(require_internal_http_auth)])
-def agent_inspect_ck_subjects_by_table(request: SubjectsByTableRequest, response: Response) -> dict[str, Any]:
+def agent_inspect_ck_subjects_by_table(
+    request: SubjectsByTableRequest, response: Response, include_table_presence: bool = False,
+) -> dict[str, Any]:
     result = service.inspect_ck_subjects_by_table(
         request.request_user_union_id,
         request.request_user_open_id,
@@ -336,6 +345,8 @@ def agent_inspect_ck_subjects_by_table(request: SubjectsByTableRequest, response
         request.target_tables,
         audit_context=request.audit_context(),
     )
+    if not include_table_presence:
+        result = {key: value for key, value in result.items() if key != "table_presence"}
     return _audit_http_result(result, response)
 
 

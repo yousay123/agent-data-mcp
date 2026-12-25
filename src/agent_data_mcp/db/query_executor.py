@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, urlencode, urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 from agent_data_mcp.config import Settings
 from agent_data_mcp.models.contracts import (
@@ -163,19 +163,32 @@ class ClickHouseJdbcTarget:
     password: str
 
 
+class ClickHouseResponse(dict[str, Any]):
+    responding_node: str | None
+
+
+class _DirectTargetRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # A direct node request must keep its credentials on that endpoint.
+        return None
+
+
+_open_direct = build_opener(_DirectTargetRedirectHandler()).open
+
+
 class TChouseCQueryExecutor(QueryExecutor):
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._slots = threading.BoundedSemaphore(settings.query_max_concurrency)
 
-    def _execute_with_replay(self, *, target: "ClickHouseJdbcTarget", **kwargs: Any) -> dict[str, Any]:
+    def _execute_with_replay(self, *, target: ClickHouseJdbcTarget, replay: bool = True, **kwargs: Any) -> dict[str, Any]:
         """Run the query, replaying it only when it certainly never ran.
 
         Replays happen for a refused/unresolvable connection or an explicit
         TOO_MANY_SIMULTANEOUS_QUERIES answer from ClickHouse. Timeouts, resets and gateway
         errors are never replayed: the query may still be running.
         """
-        attempts = self.settings.ck_transient_max_attempts
+        attempts = self.settings.ck_transient_max_attempts if replay else 1
         for attempt in range(attempts):
             last = attempt + 1 >= attempts
             try:
@@ -196,8 +209,10 @@ class TChouseCQueryExecutor(QueryExecutor):
         self,
         credential: CredentialRef,
         sql: str,
-        timeout_seconds: int,
+        timeout_seconds: float,
         max_rows: int | None = None,
+        *,
+        node_target: ClickHouseJdbcTarget | None = None,
     ) -> QueryResult:
         started = time.perf_counter()
         effective_max_rows = self.settings.max_rows if max_rows is None else max_rows
@@ -213,7 +228,10 @@ class TChouseCQueryExecutor(QueryExecutor):
             )
 
         query_id = f"q_{uuid.uuid4().hex}"
-        if not self._slots.acquire(timeout=self.settings.query_queue_wait_seconds):
+        queue_timeout = self.settings.query_queue_wait_seconds
+        if node_target is not None:
+            queue_timeout = min(queue_timeout, timeout_seconds)
+        if not self._slots.acquire(timeout=queue_timeout):
             return _error_result(
                 started=started,
                 credential=credential,
@@ -225,21 +243,27 @@ class TChouseCQueryExecutor(QueryExecutor):
                 retryable=True,
             )
         try:
-            target = parse_clickhouse_jdbc_url(credential.jdbc_url)
+            target = node_target or parse_clickhouse_jdbc_url(credential.jdbc_url)
+            if node_target is not None:
+                timeout_seconds -= time.perf_counter() - started
+                if timeout_seconds <= 0:
+                    raise TimeoutError
             payload = self._execute_with_replay(
                 target=target,
+                replay=node_target is None,
                 sql=sql,
                 query_id=query_id,
                 timeout_seconds=timeout_seconds,
                 query_settings={
                     "max_execution_time": str(
-                        min(timeout_seconds, self.settings.query_timeout_seconds)
+                        min(max(1, int(timeout_seconds)), self.settings.query_timeout_seconds)
                     ),
                     "result_overflow_mode": "throw",
                     **({"max_result_rows": str(effective_max_rows)}
                        if effective_max_rows > 0 else {}),
                 },
                 max_response_bytes=self.settings.query_max_response_bytes,
+                **({"direct_target": True} if node_target is not None else {}),
             )
         except QueryResponseTooLarge:
             return _error_result(
@@ -328,6 +352,13 @@ class TChouseCQueryExecutor(QueryExecutor):
             self._slots.release()
         rows = payload.get("data", [])
         meta = payload.get("meta", [])
+        if node_target is not None and not _complete_node_response(rows, meta, payload.get("rows")):
+            return _error_result(
+                started=started, credential=credential, query_id=query_id, sql=sql,
+                message="数据节点响应缺少完整的行或列信息",
+                result_class=ResultClass.INCONCLUSIVE,
+                error_code="query_result_incomplete", retryable=False,
+            )
         columns = [
             ColumnMeta(
                 name=str(column.get("name")),
@@ -371,6 +402,7 @@ class TChouseCQueryExecutor(QueryExecutor):
             columns=columns,
             rows=rows,
             row_count=row_count,
+            responding_node=getattr(payload, "responding_node", None),
             rows_before_limit_at_least=rows_before_limit_at_least,
             read_rows=_optional_int(statistics.get("rows_read")),
             read_bytes=_optional_int(statistics.get("bytes_read")),
@@ -378,6 +410,20 @@ class TChouseCQueryExecutor(QueryExecutor):
             execution_ms=_elapsed_ms(started),
             quality_warnings=[],
         )
+
+
+def _complete_node_response(rows: Any, meta: Any, count: Any) -> bool:
+    if not isinstance(rows, list) or not isinstance(meta, list) or not meta:
+        return False
+    if str(count) != str(len(rows)):
+        return False
+    if any(
+        not isinstance(item, dict) or not isinstance(item.get("name"), str)
+        or not isinstance(item.get("type"), str) for item in meta
+    ):
+        return False
+    names = {item["name"] for item in meta}
+    return len(names) == len(meta) and all(isinstance(row, dict) and row.keys() == names for row in rows)
 
 
 def parse_clickhouse_jdbc_url(jdbc_url: str) -> ClickHouseJdbcTarget:
@@ -418,9 +464,11 @@ def execute_clickhouse_json(
     target: ClickHouseJdbcTarget,
     sql: str,
     query_id: str,
-    timeout_seconds: int,
+    timeout_seconds: float,
     query_settings: dict[str, str] | None = None,
     max_response_bytes: int = 64 * 1024 * 1024,
+    *,
+    direct_target: bool = False,
 ) -> dict[str, Any]:
     query = sql.strip().rstrip(";")
     if " format " not in f" {query.lower()} ":
@@ -458,16 +506,23 @@ def execute_clickhouse_json(
             "X-ClickHouse-Key": target.password,
         },
     )
-    with urlopen(request, timeout=timeout_seconds) as response:
+    open_request = _open_direct if direct_target else urlopen
+    with open_request(request, timeout=timeout_seconds) as response:
         body_bytes = response.read(max_response_bytes + 1)
         if len(body_bytes) > max_response_bytes:
             raise QueryResponseTooLarge()
         body = body_bytes.decode("utf-8")
+        display_name = getattr(response, "headers", {}).get("X-ClickHouse-Server-Display-Name")
     # Defense in depth for an older/proxied ClickHouse that ignores the Decimal
     # quoting setting. This preserves the JSON token text instead of first
     # rounding it through Python float. The server-side quote settings above are
     # still authoritative for Decimal scale and 64-bit integer fidelity.
-    return json.loads(body, parse_float=str)
+    payload = ClickHouseResponse(json.loads(body, parse_float=str))
+    payload.responding_node = (
+        display_name if isinstance(display_name, str)
+        and re.fullmatch(r"[A-Za-z0-9_.:-]{1,255}", display_name) else None
+    )
+    return payload
 
 
 def sanitize_clickhouse_error(exc: HTTPError, password: str) -> str:

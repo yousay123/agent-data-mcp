@@ -461,7 +461,13 @@ def test_access_inspection_endpoints_forward_explicit_scopes(monkeypatch) -> Non
 
     def fake_subjects(*args, audit_context):
         captured["subjects"] = (args, audit_context)
-        return {"status": "success", "verdict": "consistent", "audit_id": "access_audit_" + "a" * 32}
+        return {
+            "status": "success", "verdict": "consistent", "audit_id": "access_audit_" + "a" * 32,
+            "table_presence": [
+                {"database": "demo", "table": "orders", "node": "single_endpoint",
+                 "status": "present", "engine": "Memory"},
+            ],
+        }
 
     def fake_resources(*args, audit_context):
         captured["resources"] = (args, audit_context)
@@ -476,10 +482,12 @@ def test_access_inspection_endpoints_forward_explicit_scopes(monkeypatch) -> Non
         "caller_sender_type": "user",
     }
     client = TestClient(app)
-    subjects = client.post(
-        "/agent/inspect-ck-subjects-by-table",
-        headers={"X-Internal-Auth": "test-token"},
-        json={**common, "target_tables": ["demo.orders"]},
+    table_route = "/agent/inspect-ck-subjects-by-table"
+    table_scope = {**common, "target_tables": ["demo.orders"]}
+    headers = {"X-Internal-Auth": "test-token"}
+    subjects = client.post(table_route, headers=headers, json=table_scope)
+    subjects_with_presence = client.post(
+        table_route, headers=headers, json=table_scope, params={"include_table_presence": "true"},
     )
     resources = client.post(
         "/agent/inspect-ck-resources-by-subject",
@@ -489,6 +497,14 @@ def test_access_inspection_endpoints_forward_explicit_scopes(monkeypatch) -> Non
 
     assert subjects.status_code == 200
     assert subjects.headers["X-Data-MCP-Audit-Id"] == "access_audit_" + "a" * 32
+    assert "table_presence" not in subjects.json()
+    assert subjects_with_presence.status_code == 200
+    with_presence = subjects_with_presence.json()
+    assert with_presence.pop("table_presence") == [
+        {"database": "demo", "table": "orders", "node": "single_endpoint",
+         "status": "present", "engine": "Memory"},
+    ]
+    assert subjects.json() == with_presence
     assert resources.status_code == 200
     assert resources.headers["X-Data-MCP-Audit-Id"] == "access_audit_" + "b" * 32
     assert captured["subjects"][0] == ("on_user", "ou_user", "cli_allowed", ["demo.orders"])

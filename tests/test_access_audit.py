@@ -577,6 +577,7 @@ def test_different_table_case_does_not_supply_another_tables_columns():
     grant = snapshot["grants"][0]
     snapshot["grants"] = [dict(grant, column="synthetic_lower"),
                           dict(grant, table="Orders", column="synthetic_upper")]
+    snapshot["tables"].append(_table("Orders"))
     auditor = _auditor({"node-a": snapshot})
     result = auditor.subjects_by_table(target_tables=["demo.orders", "demo.Orders"])
     exact_columns = {row["target_table"]: row["granted_columns"]
@@ -1630,3 +1631,30 @@ def test_compacted_resource_audit_preserves_record_count_in_audit_log(monkeypatc
     event = next(event for event in events if event.event_type == "ck_access_resources_by_subject")
     assert event.detail["result_count"] == expected_count
     assert event.detail["node_result_count"] == expected_count
+
+
+@pytest.mark.parametrize(
+    ("missing", "visible", "verdict"),
+    [
+        ((), True, "consistent"),
+        ((NODE_IDS[1],), True, "partial"),
+        (tuple(NODE_IDS), True, "partial"),
+        ((NODE_IDS[1],), False, "inconclusive"),
+    ],
+)
+def test_table_holder_audit_reports_per_node_table_presence(missing, visible, verdict):
+    snapshots = _snapshots()
+    for node in missing:
+        snapshot = snapshots[node]
+        snapshot["tables"] = [row for row in snapshot["tables"] if row["name"] != "orders"]
+        if not visible:
+            snapshot["grants"] = [row for row in snapshot["grants"] if row["user_name"] != ENTRY.user]
+    result = SyntheticCluster(snapshots).auditor().subjects_by_table(target_tables=["demo.orders"])
+    assert result["verdict"] == verdict
+    actual = {row["node"]: (row["status"], row["engine"]) for row in result["table_presence"]}
+    assert actual == {
+        node: (("missing" if visible else "unknown", None) if node in missing
+               else ("present", "Distributed"))
+        for node in NODE_IDS
+    }
+    assert "orphan_grant" not in str(result)
