@@ -293,3 +293,21 @@ node scripts/build-native-guard.mjs <ABSOLUTE_GO_BINARY> darwin arm64
 上游代码存在不等于任意已安装版本都包含该代码；部署时核对具体提交/构建及真实 Gateway 能力。外层 Claude Code 的完整业务验收与本机 Codex 路径的验收分开记录。
 
 旧部署的名称及配置兼容规则见 [名称迁移](naming-compatibility.md)。
+
+### 查询所有已配置节点
+
+查询校验和查询执行可用 `all_nodes: true` 指定同一节点范围。服务仅对
+`tchouse-c` 下显式查询 `system.*` 的 SELECT 启用此模式，并继续执行现有
+只读、权限和系统表规则。校验签发的计划绑定此选项，范围变化须重新校验。
+
+执行时复用 `DATA_MCP_ACCESS_AUDIT_CLUSTER_NODES` 的拓扑，并在每个直连节点上
+使用本人的数据库账号。每个节点独立应用 LIMIT、排序和聚合，然后直接拼接。
+`source_nodes` 列出本次验证并执行的节点，`source_node_column` 指明逐行来源列，
+默认使用 `_source_node`，如遇同名列会加数字后缀。任一节点不可达、响应身份
+无法验证、列定义不一致或合并结果超限时，整次查询失败。节点直连端点需保留各自
+唯一的 `X-ClickHouse-Server-Display-Name` 响应头。普通查询若有该响应头，
+通过 `responding_node` 返回其显示名。
+
+按表审计通过 `table_presence` 返回每张表在各个已检查节点上的状态和可见引擎。
+`missing` 表示已验证缺失，`unknown` 表示当前身份无法验证表的存在性，
+对应的审计判定为 `inconclusive`。该模式需配套能接收这些字段的插件版本。

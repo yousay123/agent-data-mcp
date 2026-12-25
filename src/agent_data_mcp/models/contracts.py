@@ -169,6 +169,10 @@ class QueryResult(BaseModel):
     columns: list[ColumnMeta] = Field(default_factory=list)
     rows: list[dict[str, Any]] = Field(default_factory=list)
     row_count: int = 0
+    responding_node: str | None = None
+    source_nodes: list[str] | None = None
+    source_node_column: str | None = None
+    failed_node: str | None = None
     rows_before_limit_at_least: int | None = None
     effective_limit: int | None = None
     read_rows: int | None = None
