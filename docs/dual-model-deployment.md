@@ -310,4 +310,5 @@ node scripts/build-native-guard.mjs <ABSOLUTE_GO_BINARY> darwin arm64
 
 按表审计通过 `table_presence` 返回每张表在各个已检查节点上的状态和可见引擎。
 `missing` 表示已验证缺失，`unknown` 表示当前身份无法验证表的存在性，
-对应的审计判定为 `inconclusive`。该模式需配套能接收这些字段的插件版本。
+对应的审计判定为 `inconclusive`。HTTP 客户端通过查询参数
+`include_table_presence=true` 请求新增字段。服务端对未请求该字段的客户端保留原响应形状。

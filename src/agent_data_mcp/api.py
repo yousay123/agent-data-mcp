@@ -335,7 +335,9 @@ def _audit_http_result(result: dict[str, Any], response: Response) -> dict[str, 
 
 
 @app.post("/agent/inspect-ck-subjects-by-table", dependencies=[Depends(require_internal_http_auth)])
-def agent_inspect_ck_subjects_by_table(request: SubjectsByTableRequest, response: Response) -> dict[str, Any]:
+def agent_inspect_ck_subjects_by_table(
+    request: SubjectsByTableRequest, response: Response, include_table_presence: bool = False,
+) -> dict[str, Any]:
     result = service.inspect_ck_subjects_by_table(
         request.request_user_union_id,
         request.request_user_open_id,
@@ -343,6 +345,8 @@ def agent_inspect_ck_subjects_by_table(request: SubjectsByTableRequest, response
         request.target_tables,
         audit_context=request.audit_context(),
     )
+    if not include_table_presence:
+        result = {key: value for key, value in result.items() if key != "table_presence"}
     return _audit_http_result(result, response)
 
 
