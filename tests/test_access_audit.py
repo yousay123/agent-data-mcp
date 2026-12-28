@@ -1137,6 +1137,7 @@ def test_access_inspection_requires_turn_and_limits_calls_per_turn() -> None:
     assert missing_turn["error_code"] == "access_inspection_turn_required"
     assert first["verdict"] == "consistent"
     assert second["error_code"] == "access_inspection_rate_limit"
+    assert second["message"] == "本轮审计次数已用完"
     assert next_turn["verdict"] == "consistent"
 
 
@@ -1448,6 +1449,36 @@ def test_caller_revocation_prevents_false_orphan_verdict():
     assert result["verdict"] == "inconclusive"
     assert result["node_errors"][0]["reason"] == "resource_visibility_unproven"
     assert "resource_metadata_anomalies" not in result
+
+
+def _cluster_with_dropped_table_revoked_from_caller_role(*extra):
+    """A dropped table keeps its revoke row in a role the caller also holds."""
+    cluster = SyntheticCluster()
+    for snapshot in cluster.snapshots.values():
+        snapshot["grants"] = [row for row in snapshot["grants"] if row.get("user_name") != ENTRY.user]
+        snapshot["role_grants"].append({**snapshot["role_grants"][0], "user_name": ENTRY.user, "role_name": None})
+        snapshot["grants"].extend([
+            _grant(None), _grant("dropped", revoke=1), *(dict(row) for row in extra),
+        ])
+    return cluster
+
+
+@pytest.mark.parametrize("extra", [
+    _grant(None, user=ENTRY.user, role=None),
+    _grant(None, access_type="SHOW TABLES"),
+    _grant(None, access_type="SHOW ACCESS"),
+])
+def test_dropped_table_revoke_is_orphan_when_caller_still_sees_the_database(extra):
+    result = _cluster_with_dropped_table_revoked_from_caller_role(extra).resources()
+    assert result["status"] == "success" and result["verdict"] == "partial"
+    assert [(item["table"], item["kind"]) for item in result["resource_metadata_anomalies"]] == [("dropped", "orphan_grant")]
+    assert any(row.get("table") == "orders" for row in result["node_results"][NODE_IDS[0]])
+
+
+def test_dropped_table_revoke_stays_unproven_without_another_visible_right():
+    result = _cluster_with_dropped_table_revoked_from_caller_role().resources()
+    assert result["verdict"] == "inconclusive"
+    assert {error["reason"] for error in result["node_errors"]} == {"resource_visibility_unproven"}
 
 
 def test_inconsistent_table_catalog_queries_are_not_proof_of_presence():

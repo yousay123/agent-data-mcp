@@ -1042,18 +1042,11 @@ def _metadata_visibility_errors(
             for anomaly in anomalies:
                 if node not in anomaly["missing_on"]:
                     continue
-                grants = [
-                    item["grant"] for item in active
+                matched = [
+                    item for item in active
                     if _grant_matches_table(item["grant"], anomaly["database"], anomaly["table"])
                 ]
-                visibility = [grant for grant in grants if grant["access_type"] in {"ALL", "SHOW", "SHOW TABLES", "SELECT"}]
-                positive = any(not int(grant["is_partial_revoke"]) and grant["column"] is None for grant in visibility)
-                revoked = any(
-                    int(grant["is_partial_revoke"]) and not int(grant["grant_option"])
-                    and grant["access_type"] in {"ALL", "SHOW", "SHOW DATABASES", "SHOW TABLES", "SHOW COLUMNS", "SELECT"}
-                    for grant in grants
-                )
-                if not positive or revoked:
+                if not _table_visibility_proven(matched):
                     errors.append({
                         "node": node, "reason": "resource_visibility_unproven",
                         "database": anomaly["database"], "table": anomaly["table"],
@@ -1061,6 +1054,42 @@ def _metadata_visibility_errors(
         except (RuntimeError, TypeError, ValueError, KeyError) as exc:
             errors.append(_inspection_node_error(node, exc))
     return errors
+
+
+# ClickHouse shows a table to anyone holding any table-level right on it. Each entry
+# is a right that proves visibility and the revokes that may take it away. SHOW ACCESS
+# counts because it contains SHOW ROW POLICIES, which is a table-level right.
+_SHOW_REVOKES = frozenset({"ALL", "SHOW", "SHOW DATABASES", "SHOW TABLES", "SHOW COLUMNS"})
+_VISIBILITY_RIGHTS = {
+    "ALL": _SHOW_REVOKES,
+    "SHOW": _SHOW_REVOKES,
+    "SHOW TABLES": _SHOW_REVOKES,
+    "SELECT": _SHOW_REVOKES | {"SELECT"},
+    "SHOW ACCESS": frozenset({"ALL", "SHOW ACCESS", "SHOW ROW POLICIES"}),
+}
+
+
+def _table_visibility_proven(evidence: list[dict[str, Any]]) -> bool:
+    """Whether at least one principal still sees the table in system.tables.
+
+    Rights are the union of principals, so one role's revoke does not hide a table
+    another role shows.
+    """
+    by_principal: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for item in evidence:
+        by_principal[(item["source_subject_type"], item["source_subject_name"])].append(item["grant"])
+    for grants in by_principal.values():
+        granted = {
+            grant["access_type"] for grant in grants
+            if not int(grant["is_partial_revoke"]) and grant["column"] is None
+        }
+        revoked = {
+            grant["access_type"] for grant in grants
+            if int(grant["is_partial_revoke"]) and not int(grant["grant_option"])
+        }
+        if any(right in granted and not revoked & blockers for right, blockers in _VISIBILITY_RIGHTS.items()):
+            return True
+    return False
 
 
 def _table_presence(
