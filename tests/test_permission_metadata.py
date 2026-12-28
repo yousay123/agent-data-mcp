@@ -4,6 +4,7 @@ from agent_data_mcp.config import Settings
 from agent_data_mcp.db.permission_metadata import classify_ck_permission_metadata
 from agent_data_mcp.dependencies import build_container
 from agent_data_mcp.tools.service import DataMcpService
+from tests.test_query_plan import APP_ID, DATASOURCE, HUMAN_AUDIT_CONTEXT, OPEN_ID, SESSION_ID, UNION_ID, build_service
 
 USERS_SQL = (
     "SELECT name, default_roles_all, default_roles_list, default_roles_except FROM system.users "
@@ -125,3 +126,32 @@ def test_metadata_execution_reuses_identity_and_plan_and_keeps_business_plan_unc
     business = service.run_query_for_user(**common, sql=BUSINESS_SQL, query_plan_id=business_plan)
     assert business["rows"] == [{"synthetic_value": 177}]
     assert "permission_metadata_table" not in business
+
+
+def test_permission_metadata_delivery_rejects_all_nodes_without_consuming_plan(monkeypatch):
+    service = build_service()
+    plan_id = service.query_plans.issue(
+        UNION_ID, TABLES_SQL, DATASOURCE, session_id=SESSION_ID, lark_app_id=APP_ID, all_nodes=True,
+    )
+    executions = []
+
+    def execute(*_args, all_nodes=False, **_kwargs):
+        executions.append(all_nodes)
+        return {"status": "success", "rows": []}
+
+    monkeypatch.setattr(service, "_execute_sql_for_user", execute)
+    request = dict(
+        request_user_union_id=UNION_ID, request_user_open_id=OPEN_ID, request_lark_app_id=APP_ID,
+        audit_context=HUMAN_AUDIT_CONTEXT, sql=TABLES_SQL, datasource=DATASOURCE,
+        query_plan_id=plan_id, all_nodes=True,
+    )
+
+    rejected = service.run_query_for_user(**request, permission_metadata_only=True)
+    assert rejected["status"] == "validation_error"
+    assert rejected["issues"][0]["code"] == "isolated_delivery_required"
+    assert "rows" not in rejected
+    assert executions == []
+
+    ordinary = service.run_query_for_user(**request)
+    assert ordinary["status"] == "success"
+    assert executions == [True]
