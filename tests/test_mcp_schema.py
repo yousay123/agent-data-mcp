@@ -79,10 +79,11 @@ def test_tools_list_hides_injected_identity_fields() -> None:
                     "datasource",
                     "repair_chain_id",
                     "execution_mode",
+                    "all_nodes",
                 }
                 assert tool.input_schema["required"] == ["sql"]
             elif tool.name == "run_query_for_user":
-                assert set(properties) == {"sql", "datasource", "query_plan_id"}
+                assert set(properties) == {"sql", "datasource", "query_plan_id", "all_nodes"}
                 assert tool.input_schema["required"] == ["sql", "query_plan_id"]
             elif tool.name == "export_query_to_excel_file":
                 assert set(properties) == {
@@ -116,6 +117,9 @@ def test_tools_list_hides_injected_identity_fields() -> None:
             }:
                 assert properties["datasource"]["type"] == "string"
                 assert properties["datasource"]["default"] == "tchouse-c"
+            if tool.name in {"validate_sql_for_user", "run_query_for_user"}:
+                assert properties["all_nodes"]["type"] == "boolean"
+                assert properties["all_nodes"]["default"] is False
         validate_tool = next(tool for tool in tools if tool.name == "validate_sql_for_user")
         assert validate_tool.input_schema["properties"]["execution_mode"]["enum"] == [
             "single",

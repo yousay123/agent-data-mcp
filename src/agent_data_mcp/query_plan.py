@@ -68,6 +68,7 @@ class QueryPlan:
     max_runs: int
     result_context: dict[str, object]
     repair_chain_id: str | None = None
+    all_nodes: bool = False
     runs_used: int = 0
     refundable_runs: set[str] = field(default_factory=set)
 
@@ -116,6 +117,7 @@ class QueryPlanStore:
         task_id: str | None = None,
         execution_mode: str = EXECUTION_MODE_SINGLE,
         result_context: dict[str, object] | None = None,
+        all_nodes: bool = False,
     ) -> str:
         if not session_id.strip():
             raise ValueError("query plan session_id must not be empty")
@@ -143,6 +145,7 @@ class QueryPlanStore:
                 max_runs=EXECUTION_MODE_MAX_RUNS[execution_mode],
                 result_context=deepcopy(result_context or {}),
                 repair_chain_id=repair_chain_id,
+                all_nodes=all_nodes,
             )
         return plan_id
 
@@ -157,6 +160,7 @@ class QueryPlanStore:
         trust_domain: str | None = None,
         lark_app_id: str | None = None,
         task_id: str | None = None,
+        all_nodes: bool = False,
     ) -> tuple[bool, str]:
         ok, code, _ = self.consume_for_run(
             plan_id,
@@ -167,6 +171,7 @@ class QueryPlanStore:
             trust_domain=trust_domain,
             lark_app_id=lark_app_id,
             task_id=task_id,
+            all_nodes=all_nodes,
         )
         return ok, code
 
@@ -181,6 +186,7 @@ class QueryPlanStore:
         trust_domain: str | None = None,
         lark_app_id: str | None = None,
         task_id: str | None = None,
+        all_nodes: bool = False,
     ) -> tuple[bool, str, QueryPlanRun | None]:
         domain = _resolve_trust_domain(trust_domain, lark_app_id)
         with self._lock:
@@ -203,6 +209,8 @@ class QueryPlanStore:
                 return False, code, None
             if plan.task_id != task_id:
                 return False, "query_plan_task_mismatch", None
+            if plan.all_nodes != all_nodes:
+                return False, "query_plan_node_scope_mismatch", None
             if plan.runs_used >= plan.max_runs:
                 code = (
                     "query_plan_already_consumed"

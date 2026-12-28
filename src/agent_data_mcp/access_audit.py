@@ -156,9 +156,27 @@ class AccessInspectionAuditor:
         tables = sorted({_validate_table(value) for value in target_tables})
         if not tables or len(tables) > _INSPECTION_TABLE_LIMIT:
             raise ValueError("target_tables must contain 1..50 database.table names")
-        snapshots, preflight, _ = self._snapshots()
+        snapshots, preflight, cluster = self._snapshots()
         if snapshots is None:
             return _inspection_failure(preflight, "subjects_by_table", target_tables=tables)
+
+        resources = [tuple(table.split(".", 1)) for table in tables]
+        metadata, metadata_preflight = self._table_metadata_snapshots(
+            resources, cluster, include_distributed=False,
+        )
+        preflight = {**preflight, **metadata_preflight}
+        if metadata is None:
+            return _inspection_failure(preflight, "subjects_by_table", target_tables=tables)
+        anomalies = _resource_metadata_anomalies(resources, metadata)
+        visibility_errors = _metadata_visibility_errors(anomalies, snapshots, self.target.user)
+        preflight["table_presence"] = _table_presence(resources, metadata, visibility_errors)
+        if visibility_errors:
+            return _inspection_failure(
+                {**preflight, "status": "error", "result_class": "inconclusive",
+                 "verdict": "inconclusive", "error_code": "access_inspection_metadata_incomplete",
+                 "node_errors": visibility_errors},
+                "subjects_by_table", target_tables=tables,
+            )
 
         node_results: dict[str, list[dict[str, Any]]] = {}
         try:
@@ -314,6 +332,7 @@ class AccessInspectionAuditor:
 
     def _table_metadata_snapshots(
         self, resources: list[tuple[str, str]], cluster: ClusterContext | None,
+        *, include_distributed: bool = True,
     ) -> tuple[dict[str, list[dict[str, Any]]] | None, dict[str, Any]]:
         nodes = list(cluster[0].nodes) if cluster else ["single_endpoint"]
         metadata: dict[str, list[dict[str, Any]]] = {}
@@ -322,7 +341,7 @@ class AccessInspectionAuditor:
         for node_id in nodes:
             try:
                 metadata[node_id], fingerprints[node_id] = self._table_metadata_for_node(
-                    resources, node_id, cluster,
+                    resources, node_id, cluster, include_distributed=include_distributed,
                 )
                 if cluster:
                     plan, topology = cluster
@@ -354,6 +373,7 @@ class AccessInspectionAuditor:
 
     def _table_metadata_for_node(
         self, resources: list[tuple[str, str]], node_id: str, cluster: ClusterContext | None,
+        *, include_distributed: bool,
     ) -> tuple[list[dict[str, Any]], dict[str, str]]:
         def query(sql: str, columns: tuple[str, ...]) -> list[dict[str, Any]]:
             if cluster:
@@ -397,10 +417,10 @@ class AccessInspectionAuditor:
                 "WHERE engine = 'Distributed' ORDER BY database, name",
                 _SYSTEM_TABLES_PROJECTION,
             )
-            if resource_set
-            else []
+            if resource_set and include_distributed
+            else [row for row in scoped_rows if row.get("engine") == "Distributed"]
         )
-        if cluster:
+        if cluster or not include_distributed:
             _validate_cluster_table_rows(resource_set, scoped_rows, distributed_rows)
         target_rows = [
             row
@@ -773,12 +793,13 @@ def _inspection_result(
         ]
         differences.sort(key=record_key)
 
+    tables_missing = any(item["status"] == "missing" for item in preflight.get("table_presence", ()))
     result = dict(preflight)
     result.update(
         {
             "status": "success",
             "result_class": "success",
-            "verdict": "consistent" if consistent and not resource_metadata_anomalies else "partial",
+            "verdict": "consistent" if consistent and not resource_metadata_anomalies and not tables_missing else "partial",
             "has_column_grants": has_column_grants,
             "mode": mode,
             **scope,
@@ -1037,10 +1058,31 @@ def _metadata_visibility_errors(
                         "node": node, "reason": "resource_visibility_unproven",
                         "database": anomaly["database"], "table": anomaly["table"],
                     })
-                    break
         except (RuntimeError, TypeError, ValueError, KeyError) as exc:
             errors.append(_inspection_node_error(node, exc))
     return errors
+
+
+def _table_presence(
+    resources: list[tuple[str, str]],
+    metadata: dict[str, list[dict[str, Any]]],
+    visibility_errors: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    engines = {
+        node: {(row["database"], row["name"]): row["engine"] for row in rows}
+        for node, rows in metadata.items()
+    }
+    uncertain = {(item["node"], item.get("database"), item.get("table")) for item in visibility_errors}
+    presence: list[dict[str, Any]] = []
+    for database, table in resources:
+        for node, tables in engines.items():
+            engine = tables.get((database, table))
+            unknown = (node, database, table) in uncertain or (node, None, None) in uncertain
+            status = "present" if engine is not None else "unknown" if unknown else "missing"
+            presence.append({
+                "database": database, "table": table, "node": node, "status": status, "engine": engine,
+            })
+    return presence
 
 
 def _mark_missing_resources(rows: list[dict[str, Any]], anomalies: list[dict[str, Any]], node: str) -> None:

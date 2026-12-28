@@ -13,6 +13,8 @@ from agent_data_mcp.credentials.base import (
     CredentialMappingUnavailable,
     UnsupportedCredentialDatasource,
 )
+from agent_data_mcp.db.cluster_query import all_node_query_issue, execute_all_nodes
+from agent_data_mcp.db.query_executor import TChouseCQueryExecutor
 from agent_data_mcp.db.permission_metadata import (
     PermissionMappingConfigurationError,
     classify_ck_permission_metadata,
@@ -477,6 +479,7 @@ class DataMcpService:
         repair_chain_id: str | None = None,
         execution_mode: str = EXECUTION_MODE_SINGLE,
         *,
+        all_nodes: bool = False,
         declared_tables: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         user_or_error = self._build_user_context(
@@ -493,6 +496,12 @@ class DataMcpService:
                 user, None, datasource, datasource_error, audit_context
             )
             return datasource_error
+        if all_nodes:
+            node_issue = all_node_query_issue(self.container.settings, datasource, sql)
+            if node_issue:
+                node_error = self._query_plan_error(*node_issue)
+                self._audit_query_plan_rejection(user, None, datasource, node_error, audit_context)
+                return node_error
         if execution_mode not in EXECUTION_MODE_MAX_RUNS:
             mode_error = self._query_plan_error(
                 "query_plan_execution_mode_invalid",
@@ -640,6 +649,7 @@ class DataMcpService:
                 trust_domain=trust_domain,
                 task_id=task_id,
                 execution_mode=execution_mode,
+                all_nodes=all_nodes,
                 result_context=canonical_result_context(
                     result.normalized_sql,
                     datasource=datasource,
@@ -667,6 +677,7 @@ class DataMcpService:
         audit_context: AuditContext | None = None,
         *,
         query_plan_id: str,
+        all_nodes: bool = False,
         permission_metadata_only: bool = False,
         declared_tables: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
@@ -705,6 +716,12 @@ class DataMcpService:
         permission_metadata = None
         mapping_query = None
         execution_sql = sql
+        if permission_metadata_only and all_nodes:
+            error = self._query_plan_error(
+                "isolated_delivery_required", "全节点查询必须使用普通查询或受保护投递"
+            )
+            self._audit_query_plan_rejection(user, query_plan_id, datasource, error, audit_context)
+            return error
         if permission_metadata_only:
             config_invalid = False
             if datasource == "tchouse-c":
@@ -752,6 +769,7 @@ class DataMcpService:
             user=user,
             request_user_tchouse_account=request_user_tchouse_account,
             audit_context=audit_context,
+            all_nodes=all_nodes,
         )
         if plan_error is not None:
             self._audit_query_plan_rejection(
@@ -766,6 +784,7 @@ class DataMcpService:
             request_user_tchouse_account,
             audit_context,
             plan_run.repair_chain_id,
+            **({"all_nodes": True} if all_nodes else {}),
             **({"declared_tables": declared_tables} if declared_tables is not None else {}),
         )
         if (
@@ -1257,6 +1276,7 @@ class DataMcpService:
         user: UserContext,
         request_user_tchouse_account: str | None,
         audit_context: AuditContext | None,
+        all_nodes: bool = False,
     ) -> tuple[dict[str, Any] | None, QueryPlanRun | None, str]:
         if not isinstance(query_plan_id, str) or not query_plan_id.strip():
             return (
@@ -1268,7 +1288,7 @@ class DataMcpService:
             )
         query_plan_id = query_plan_id.strip()
         binding = dict(session_id=session_id, union_id=union_id, sql=sql,
-                       datasource=datasource, trust_domain=trust_domain, task_id=task_id)
+                       datasource=datasource, trust_domain=trust_domain, task_id=task_id, all_nodes=all_nodes)
         ok, code, plan_run = self.query_plans.consume_for_run(query_plan_id, **binding)
         recovery_reasons = {
             "query_plan_expired": "expired",
@@ -1281,7 +1301,7 @@ class DataMcpService:
             "query_plan_task_mismatch": "binding_mismatch",
             "query_plan_sql_mismatch": "binding_mismatch",
         }
-        if not ok and code in recovery_reasons:
+        if not ok and not all_nodes and code in recovery_reasons:
             # A new validation under this call's trusted context, never a
             # transfer of the old plan's permissions, approval or repair state.
             validation = self.validate_sql_for_user(
@@ -1484,6 +1504,7 @@ class DataMcpService:
         repair_chain_id: str | None = None,
         result_max_rows: int | None = None,
         *,
+        all_nodes: bool = False,
         declared_tables: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         operation_started = datetime.now(UTC)
@@ -1554,12 +1575,27 @@ class DataMcpService:
         }
         if result_max_rows is not None:
             executor_kwargs["max_rows"] = result_max_rows
-        result = adapter.executor.run(**executor_kwargs)
         issue_codes = {issue.code for issue in validation.issues}
+        service_limit = bool(issue_codes & {"limit_injected", "limit_capped"})
+        if all_nodes:
+            node_issue = all_node_query_issue(self.container.settings, datasource, validation.normalized_sql)
+            if node_issue:
+                return self._query_plan_error(*node_issue)
+            if not isinstance(adapter.executor, TChouseCQueryExecutor) or not isinstance(credential, CredentialRef):
+                return self._query_plan_error("all_nodes_unsupported", "该数据源不支持查所有节点")
+            result = execute_all_nodes(
+                adapter.executor, credential, validation.normalized_sql, executor_timeout,
+                self._query_max_rows(audit_context),
+                service_limit=validation.effective_limit if service_limit else None,
+                user_limit=None if service_limit else validation.effective_limit,
+            )
+        else:
+            result = adapter.executor.run(**executor_kwargs)
         result.limit_injected = "limit_injected" in issue_codes
         result.limit_capped = "limit_capped" in issue_codes
-        result.effective_limit = validation.effective_limit
-        if result.status == Status.SUCCESS and validation.effective_limit is not None:
+        if not all_nodes:
+            result.effective_limit = validation.effective_limit
+        if not all_nodes and result.status == Status.SUCCESS and validation.effective_limit is not None:
             service_limited = result.limit_injected or result.limit_capped
             result.user_limit_reached = (
                 not service_limited and result.row_count >= validation.effective_limit
@@ -1624,12 +1660,16 @@ class DataMcpService:
                     "execution_ms": result.execution_ms,
                     "result_class": result.result_class,
                     "error_code": result.error_code,
+                    **({"all_nodes": True, "failed_node": result.failed_node} if all_nodes else {}),
                     "repair_chain_id": repair_chain_id,
                     **self._audit_detail(audit_context),
                 },
             )
         )
-        response = result.model_dump()
+        optional_node_fields = {"responding_node", "source_nodes", "source_node_column", "failed_node"}
+        response = result.model_dump(exclude={
+            field for field in optional_node_fields if getattr(result, field) is None
+        })
         response["tables"] = validation.tables
         self._attach_sql_account_binding(response, credential)
         return response
