@@ -1,5 +1,8 @@
 import json
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from io import BytesIO
+from threading import Thread
 from urllib.error import URLError
 from urllib.parse import parse_qs, urlsplit
 
@@ -8,7 +11,7 @@ import pytest
 from agent_data_mcp.config import Settings
 from agent_data_mcp.db import query_executor
 from agent_data_mcp.db.cluster_query import all_node_query_issue, execute_all_nodes
-from agent_data_mcp.db.query_executor import TChouseCQueryExecutor
+from agent_data_mcp.db.query_executor import ClickHouseJdbcTarget, TChouseCQueryExecutor
 from agent_data_mcp.models.contracts import ColumnMeta, CredentialRef, Status, TableMeta
 from tests.test_access_audit import CONFIG, ENTRY, NODE_IDS, NODES
 from tests.test_query_plan import APP_ID, HUMAN_AUDIT_CONTEXT, OPEN_ID, UNION_ID, build_service
@@ -100,7 +103,8 @@ def database(monkeypatch):
         records = [(CREDENTIAL.tchouse_account, "own-1"), ("sample_other", "other-2")]
         rows = [{"_source_node": key + options.get("padding", "")} for owner, key in records
                 if owner == request.get_header("X-clickhouse-user")]
-        columns = [{"name": "_source_node", "type": "String"}]
+        column_type = "Nullable(String)" if node == 1 and options.get("schema_mismatch") else "String"
+        columns = [{"name": "_source_node", "type": column_type}]
         if node == 1 and options.get("wrong_response"):
             name = NODES[0]["hostname"]
         return FakeHttpResponse(
@@ -135,6 +139,7 @@ def test_all_nodes_returns_duplicates_with_collision_free_source_labels(database
 
 @pytest.mark.parametrize(("options", "code"), [
     ({"node_failed": True}, "datasource_unreachable"),
+    ({"schema_mismatch": True}, "all_nodes_schema_mismatch"),
     ({"wrong_response": True}, "all_nodes_node_identity_unverified"),
     ({"topology_fault": "wrong_account"}, "all_nodes_topology_or_response_unverified"),
     ({"topology_fault": "missing_node"}, "all_nodes_topology_or_response_unverified"),
@@ -147,6 +152,49 @@ def test_all_nodes_returns_no_partial_result(database, options, code):
     assert result.failed_node == NODE_IDS[1]
     assert result.error_code == code
     assert not result.rows and not result.columns
+    assert result.row_count == 0
+
+
+def test_direct_node_query_does_not_follow_http_redirect():
+    requests = []
+
+    class RedirectingNode(BaseHTTPRequestHandler):
+        def do_POST(self):
+            requests.append(("POST", urlsplit(self.path).path))
+            self.send_response(HTTPStatus.SEE_OTHER)
+            self.send_header("Location", "/redirected")
+            self.end_headers()
+
+        def do_GET(self):
+            requests.append(("GET", urlsplit(self.path).path))
+            payload = {
+                "data": [{"_source_node": "synthetic-row"}],
+                "meta": [{"name": "_source_node", "type": "String"}],
+                "rows": 1,
+            }
+            self.send_response(HTTPStatus.OK)
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode("utf-8"))
+
+    with HTTPServer(("127.0.0.1", 0), RedirectingNode) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            target = ClickHouseJdbcTarget(
+                endpoint=f"http://127.0.0.1:{server.server_port}/node",
+                database="default",
+                user=CREDENTIAL.tchouse_account,
+                password="test-only",
+            )
+            result = TChouseCQueryExecutor(Settings()).run(CREDENTIAL, SQL, 5, node_target=target)
+        finally:
+            server.shutdown()
+            worker.join()
+
+    assert requests == [("POST", "/node")]
+    assert result.status == Status.ERROR
+    assert result.error_code == "http_303"
+    assert result.rows == []
 
 
 @pytest.mark.parametrize(("setting", "limit", "code"), [

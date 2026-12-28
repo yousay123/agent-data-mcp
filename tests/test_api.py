@@ -434,6 +434,8 @@ def test_permission_metadata_endpoint_is_authenticated_and_selects_fixed_service
     assert client.post(route, json=body).status_code == 401
     assert not calls
     headers = {"X-Internal-Auth": "test-token"}
+    assert client.post(route, headers=headers, json={**body, "all_nodes": True}).status_code == 422
+    assert not calls
     assert client.post(route, headers=headers, json=body).status_code == 200
     assert calls[-1][0][0] == "on_synthetic"
     assert calls[-1][1]["permission_metadata_only"] is True
