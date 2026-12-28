@@ -1955,7 +1955,10 @@ class DataMcpService:
             "result_class": "policy_error",
             "verdict": "inconclusive",
             "error_code": code,
-            "message": "当前可信调用身份无权使用权限审计接口",
+            "message": (
+                "本轮审计次数已用完" if code == "access_inspection_rate_limit"
+                else "当前可信调用身份无权使用权限审计接口"
+            ),
             "permission_scope": "ck_access_consistency_audit",
         }
 
