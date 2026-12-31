@@ -1298,6 +1298,11 @@ class SyntheticCluster:
                 assert options.get("direct_target") is True
                 pairs = set(re.findall(r"\('([^']+)', '([^']*)'\)", sql))
                 records = [row for row in snapshot["row_policies"] if (row["database"], row["table"]) in pairs]
+                if "SELECT DISTINCT database, table" in sql:
+                    records = [
+                        {"database": database, "table": table}
+                        for database, table in sorted({(row["database"], row["table"]) for row in records})
+                    ]
             elif "system.tables" in sql:
                 records = snapshot["tables"]
                 if "engine = 'Distributed'" in sql:

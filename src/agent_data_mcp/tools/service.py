@@ -59,7 +59,7 @@ from agent_data_mcp.result_context import (
     attach_returned_columns,
     canonical_result_context,
 )
-from agent_data_mcp.row_policy_audit import inspect_row_policies
+from agent_data_mcp.row_policy_audit import inspect_row_policies, subjects_with_row_policy_status
 from agent_data_mcp.source_version import (
     SourceVersionObservation,
     SourceVersionProvider,
@@ -214,12 +214,20 @@ class DataMcpService:
         request_lark_app_id: str | None,
         target_tables: list[str],
         audit_context: AuditContext | None = None,
+        *,
+        include_row_policy_status: bool = False,
     ) -> dict[str, Any]:
         """Return scoped access holders without exposing arbitrary access-metadata SQL."""
+
+        def inspect(auditor: AccessInspectionAuditor, tables: list[str]) -> dict[str, Any]:
+            if include_row_policy_status:
+                return subjects_with_row_policy_status(auditor, tables)
+            return auditor.subjects_by_table(target_tables=tables)
+
         return self._inspect_ck_tables(
             request_user_union_id, request_user_open_id, request_lark_app_id, target_tables,
             audit_context, "ck_access_subjects_by_table",
-            lambda auditor, tables: auditor.subjects_by_table(target_tables=tables),
+            inspect,
         )
 
     def inspect_ck_row_policies_by_table(
