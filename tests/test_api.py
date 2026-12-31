@@ -524,6 +524,8 @@ def test_access_inspection_endpoints_forward_explicit_scopes(monkeypatch) -> Non
     ("path", "scope"),
     [
         ("/agent/inspect-ck-subjects-by-table", {"target_tables": ["demo.orders"]}),
+        ("/agent/inspect-ck-row-policies-by-table", {"target_tables": ["demo.orders"]}),
+        ("/agent/deliver-ck-row-policy-details", {"target_tables": ["demo.orders"]}),
         (
             "/agent/inspect-ck-resources-by-subject",
             {"target_accounts": ["reader"], "target_roles": []},
