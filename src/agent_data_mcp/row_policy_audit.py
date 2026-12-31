@@ -61,25 +61,30 @@ def subjects_with_row_policy_status(
 
     evidence = _inspect(auditor, result["target_tables"], query, _row_policy_scopes)
     if evidence["status"] == "success":
-        nodes_by_table = {
-            f'{entry["database"]}.{entry["table"]}': entry["nodes"] for entry in evidence["tables"]
+        tables_by_name = {
+            f'{entry["database"]}.{entry["table"]}': entry for entry in evidence["tables"]
         }
         for table in statuses:
+            entry = tables_by_name[table]
             counts = [
                 count
-                for node, state in nodes_by_table[table].items()
-                for count in _policy_scope_counts(node, state, nodes_by_table)
+                for node, state in entry["nodes"].items()
+                for count in _policy_scope_counts(node, state, tables_by_name)
             ]
-            if None not in counts:
-                statuses[table] = "present" if any(counts) else "absent"
+            if None in counts:
+                continue
+            if any(counts):
+                statuses[table] = "present"
+            elif entry.get("view_base_tables_checked") is not False:
+                statuses[table] = "absent"
     return {**result, "row_policy_status": statuses}
 
 
-def _policy_scope_counts(node, state, nodes_by_table):
+def _policy_scope_counts(node, state, tables_by_name):
     yield state["rule_count"]
     backing = state["distributed_target"]
     if backing:
-        yield nodes_by_table[backing][node]["rule_count"]
+        yield tables_by_name[backing]["nodes"][node]["rule_count"]
 
 
 def _inspect(

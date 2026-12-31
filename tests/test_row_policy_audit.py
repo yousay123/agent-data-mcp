@@ -232,6 +232,30 @@ def test_subjects_row_policy_presence_preserves_original_audit_and_never_reads_f
     assert all("select_filter" not in sql and "apply_to_list" not in sql for sql in policy_queries)
 
 
+@pytest.mark.parametrize("engine", ["View", "MaterializedView"])
+@pytest.mark.parametrize(("policy_scope", "expected"), [
+    ("source_only", "unknown"),
+    ("direct", "present"),
+    ("database", "present"),
+])
+def test_subjects_view_status_when_source_tables_are_outside_the_audit(engine, policy_scope, expected):
+    cluster = _row_policy_cluster()
+    view = "sample_view"
+    policies = {"source_only": "shipment_storage", "direct": view, "database": ""}
+    for snapshot in cluster.snapshots.values():
+        snapshot["tables"].append({**_table(view), "engine": engine})
+        snapshot["grants"].append(_grant(view))
+        snapshot["row_policies"] = [_policy(policies[policy_scope], 3 * 5)]
+
+    result = subjects_with_row_policy_status(cluster.auditor(), [f"demo.{view}"])
+
+    assert result["row_policy_status"] == {f"demo.{view}": expected}
+    assert any(row["permission_class"] == "full_table" for row in result["results"])
+    rule_queries = [sql for _, sql in cluster.calls if "system.row_policies" in sql]
+    assert len(rule_queries) == len(NODE_IDS)
+    assert not any("shipment_storage" in sql for sql in rule_queries)
+
+
 @pytest.mark.parametrize("failure", ["denied", "timeout", "invalid_mapping", "single_node"])
 def test_subjects_row_policy_failure_leaves_grant_audit_usable(failure):
     cluster = _row_policy_cluster()
