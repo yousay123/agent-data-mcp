@@ -461,10 +461,11 @@ def test_access_inspection_endpoints_forward_explicit_scopes(monkeypatch) -> Non
     set_internal_auth(monkeypatch, "test-token")
     captured: dict[str, Any] = {}
 
-    def fake_subjects(*args, audit_context):
-        captured["subjects"] = (args, audit_context)
+    def fake_subjects(*args, audit_context, include_row_policy_status):
+        captured["subjects"] = (args, audit_context, include_row_policy_status)
         return {
             "status": "success", "verdict": "consistent", "audit_id": "access_audit_" + "a" * 32,
+            **({"row_policy_status": {"demo.orders": "unknown"}} if include_row_policy_status else {}),
             "table_presence": [
                 {"database": "demo", "table": "orders", "node": "single_endpoint",
                  "status": "present", "engine": "Memory"},
@@ -507,6 +508,14 @@ def test_access_inspection_endpoints_forward_explicit_scopes(monkeypatch) -> Non
          "status": "present", "engine": "Memory"},
     ]
     assert subjects.json() == with_presence
+    assert "row_policy_status" not in subjects.json()
+    assert "row_policy_status" not in with_presence
+    subjects_with_status = client.post(
+        table_route, headers=headers, json=table_scope, params={"include_row_policy_status": "true"},
+    )
+    assert subjects_with_status.status_code == 200
+    assert subjects_with_status.json()["row_policy_status"] == {"demo.orders": "unknown"}
+    assert captured["subjects"][2] is True
     assert resources.status_code == 200
     assert resources.headers["X-Data-MCP-Audit-Id"] == "access_audit_" + "b" * 32
     assert captured["subjects"][0] == ("on_user", "ou_user", "cli_allowed", ["demo.orders"])

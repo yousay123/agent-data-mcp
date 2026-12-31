@@ -574,20 +574,24 @@ class AccessInspectionAuditor:
             return None, base
         return snapshots, base
 
-    def query_direct(self, target: ClickHouseJdbcTarget, sql: str) -> list[dict[str, Any]]:
-        return self._query(target, sql, direct=True)
+    def query_direct(
+        self, target: ClickHouseJdbcTarget, sql: str, *, timeout_seconds: float | None = None,
+    ) -> list[dict[str, Any]]:
+        return self._query(target, sql, direct=True, timeout_seconds=timeout_seconds)
 
     def _query(
         self, target: ClickHouseJdbcTarget, sql: str, *, direct: bool = False,
+        timeout_seconds: float | None = None,
     ) -> list[dict[str, Any]]:
+        timeout = self.settings.query_timeout_seconds if timeout_seconds is None else timeout_seconds
         options = {"direct_target": True, "max_response_bytes": 8 * 1024 * 1024} if direct else {}
         payload = self.fetch(
             target,
             sql,
             f"access_audit_{uuid.uuid4().hex}",
-            self.settings.query_timeout_seconds,
+            timeout,
             {
-                "max_execution_time": str(self.settings.query_timeout_seconds),
+                "max_execution_time": str(timeout),
                 "max_result_rows": str(self.settings.access_audit_max_rows),
                 "result_overflow_mode": "throw",
             },
@@ -1420,7 +1424,8 @@ def _canonical_json(value: Any) -> str:
 
 
 def _safe_reason(exc: Exception) -> str:
-    text = str(exc).splitlines()[0][:300]
+    lines = str(exc).splitlines()
+    text = lines[0][:300] if lines else ""
     lowered = text.lower()
     if "unsupported_schema" in lowered:
         return text

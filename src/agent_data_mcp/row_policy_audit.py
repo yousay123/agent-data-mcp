@@ -3,7 +3,8 @@
 import re
 from collections import Counter
 from functools import partial
-from typing import Any
+from time import monotonic
+from typing import Any, Callable
 from urllib.error import HTTPError
 from uuid import uuid4
 
@@ -25,7 +26,7 @@ from agent_data_mcp.access_audit import (
     _validate_table,
     _INSPECTION_TABLE_LIMIT,
 )
-from agent_data_mcp.access_audit_cluster import AuditCluster
+from agent_data_mcp.access_audit_cluster import AuditCluster, Query
 from agent_data_mcp.db.query_executor import QueryResponseTooLarge, clickhouse_error_identity, read_http_error_body
 from agent_data_mcp.db.sql_parser import parse_one_sql
 
@@ -34,8 +35,59 @@ _POLICY_FIELDS = (
     "apply_to_all", "apply_to_list", "apply_to_except",
 )
 
+_POLICY_STATUS_BUDGET_SECONDS = 5
+_OBJECT_TYPES = {"View": "view", "MaterializedView": "materialized_view"}
+
 
 def inspect_row_policies(auditor: AccessInspectionAuditor, target_tables: list[str]) -> dict[str, Any]:
+    return _inspect(auditor, target_tables, auditor.query_direct, _row_policies)
+
+
+def subjects_with_row_policy_status(
+    auditor: AccessInspectionAuditor, target_tables: list[str],
+) -> dict[str, Any]:
+    result = auditor.subjects_by_table(target_tables=target_tables)
+    if result["status"] != "success":
+        return result
+
+    statuses = dict.fromkeys(result["target_tables"], "unknown")
+    deadline = monotonic() + min(_POLICY_STATUS_BUDGET_SECONDS, auditor.settings.query_timeout_seconds)
+
+    def query(target, sql):
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError("row_policy_status_budget_exhausted")
+        return auditor.query_direct(target, sql, timeout_seconds=remaining)
+
+    evidence = _inspect(auditor, result["target_tables"], query, _row_policy_scopes)
+    if evidence["status"] == "success":
+        nodes_by_table = {
+            f'{entry["database"]}.{entry["table"]}': entry["nodes"] for entry in evidence["tables"]
+        }
+        for table in statuses:
+            counts = [
+                count
+                for node, state in nodes_by_table[table].items()
+                for count in _policy_scope_counts(node, state, nodes_by_table)
+            ]
+            if None not in counts:
+                statuses[table] = "present" if any(counts) else "absent"
+    return {**result, "row_policy_status": statuses}
+
+
+def _policy_scope_counts(node, state, nodes_by_table):
+    yield state["rule_count"]
+    backing = state["distributed_target"]
+    if backing:
+        yield nodes_by_table[backing][node]["rule_count"]
+
+
+def _inspect(
+    auditor: AccessInspectionAuditor,
+    target_tables: list[str],
+    query: Query,
+    read_policies: Callable[[SnapshotQuery, set[tuple[str, str]]], list[dict[str, Any]]],
+) -> dict[str, Any]:
     if not 1 <= len(target_tables) <= _INSPECTION_TABLE_LIMIT:
         raise ValueError("target_tables must contain 1..50 database.table names")
     target_tables = sorted({_validate_table(table) for table in target_tables})
@@ -49,7 +101,6 @@ def inspect_row_policies(auditor: AccessInspectionAuditor, target_tables: list[s
         "observed_nodes": [],
         "cross_node_compared": False,
     }
-    query = auditor.query_direct
     current_node = "cluster"
     try:
         configured = auditor.settings.access_audit_cluster_nodes.strip()
@@ -96,7 +147,7 @@ def inspect_row_policies(auditor: AccessInspectionAuditor, target_tables: list[s
                     raise RuntimeError("row_policy_table_visibility_unproven")
             if any(tables[name]["engine"] == "Distributed" for name in backing & tables.keys()):
                 raise RuntimeError("distributed_mapping_unresolved")
-            policies = _row_policies(read, all_resources)
+            policies = read_policies(read, all_resources)
             total += len(policies)
             if total > auditor.settings.access_audit_max_rows:
                 raise RuntimeError("cluster_metadata_result_limit_exceeded")
@@ -113,11 +164,19 @@ def inspect_row_policies(auditor: AccessInspectionAuditor, target_tables: list[s
         }
 
     tables, differences = _compare_tables(all_resources, metadata, mappings, rows_by_node)
+    missing_tables = [
+        f'{entry["database"]}.{entry["table"]}' for entry in tables
+        if (entry["database"], entry["table"]) in resources and entry["verdict"] == "not_found"
+    ]
+    verdict = "consistent"
+    if differences:
+        verdict = "inconsistent"
+    elif missing_tables:
+        verdict = "not_found" if len(missing_tables) == len(target_tables) else "partially_not_found"
     return {
         **result, "status": "success", "cross_node_compared": True,
-        "verdict": "inconsistent" if differences else "not_found" if all(
-            table["verdict"] == "not_found" for table in tables
-        ) else "consistent",
+        "verdict": verdict,
+        "missing_tables": missing_tables,
         "tables": tables,
         "node_results": {
             node: [{"node": node, **rule} for rule in rules]
@@ -131,7 +190,9 @@ def _table_metadata(read: SnapshotQuery, resources: set[tuple[str, str]]) -> dic
     if not resources:
         return {}
     rows = read(
-        "SELECT database, name, engine, engine_full FROM system.tables "
+        "SELECT database, name, engine, "
+        "if(engine IN ('View', 'MaterializedView'), '', catalog.engine_full) AS engine_full "
+        "FROM system.tables AS catalog "
         f"WHERE (database, name) IN ({_tuples(resources)})",
         _SYSTEM_TABLES_PROJECTION,
     )
@@ -154,10 +215,29 @@ def _tuples(resources: set[tuple[str, str]]) -> str:
     return ", ".join(f"({database}, {table})" for database, table in literals)
 
 
+def _policy_scopes(resources: set[tuple[str, str]]) -> set[tuple[str, str]]:
+    # ClickHouse 23.8 stores ON db.* with an empty table field.
+    return resources | {(database, "") for database, _ in resources}
+
+
+def _row_policy_scopes(read: SnapshotQuery, resources: set[tuple[str, str]]) -> list[dict[str, Any]]:
+    scopes = _policy_scopes(resources)
+    rows = read(
+        "SELECT DISTINCT database, table FROM system.row_policies "
+        f"WHERE (database, table) IN ({_tuples(scopes)})",
+        ("database", "table"),
+    )
+    observed = set()
+    for row in rows:
+        scope = (row["database"], row["table"])
+        if not all(isinstance(value, str) for value in scope) or scope not in scopes or scope in observed:
+            raise RuntimeError("cluster_metadata_response_invalid")
+        observed.add(scope)
+    return rows
+
+
 def _row_policies(read: SnapshotQuery, resources: set[tuple[str, str]]) -> list[dict[str, Any]]:
-    # ClickHouse 23.8 stores ON db.* with an empty table field. Keep the
-    # database scope in the result, and associate it to each requested table.
-    scopes = resources | {(database, "") for database, _ in resources}
+    scopes = _policy_scopes(resources)
     rows = read(
         f"SELECT {', '.join(_POLICY_FIELDS)} FROM system.row_policies "
         f"WHERE (database, table) IN ({_tuples(scopes)})",
@@ -191,11 +271,13 @@ def _compare_tables(resources, metadata, mappings, rows_by_node):
         for node, rows in rows_by_node.items():
             rules = [row for row in rows if row["database"] == database and row["table"] in ("", table)]
             backing = mappings[node].get(name)
-            exists = name in metadata[node]
+            resource = metadata[node].get(name)
+            exists = resource is not None
             node_states[node] = {
                 "exists": exists,
                 "rule_count": len(rules) if exists else None,
                 "distributed_target": ".".join(backing) if backing else None,
+                "object_type": _OBJECT_TYPES.get(resource["engine"], "table") if exists else None,
             }
             node_rules[node] = Counter(_canonical_json(rule) for rule in rules)
         differing_rules = []
@@ -204,7 +286,7 @@ def _compare_tables(resources, metadata, mappings, rows_by_node):
             if len(set(counts.values())) > 1:
                 differing_rules.append({"rule": all_rules[rule_key], "node_counts": counts})
         presence_or_mapping_differs = len({
-            (state["exists"], state["distributed_target"]) for state in node_states.values()
+            (state["object_type"], state["distributed_target"]) for state in node_states.values()
         }) > 1
         if presence_or_mapping_differs or differing_rules:
             differences.append({
@@ -215,9 +297,10 @@ def _compare_tables(resources, metadata, mappings, rows_by_node):
         verdict = "inconsistent" if presence_or_mapping_differs or differing_rules else "consistent"
         if not any(state["exists"] for state in node_states.values()):
             verdict = "not_found"
-        tables.append({
-            "database": database, "table": table, "nodes": node_states, "verdict": verdict,
-        })
+        entry = {"database": database, "table": table, "nodes": node_states, "verdict": verdict}
+        if any(state["object_type"] in _OBJECT_TYPES.values() for state in node_states.values()):
+            entry["view_base_tables_checked"] = False
+        tables.append(entry)
     return tables, differences
 
 
@@ -242,7 +325,7 @@ def project_row_policy_metadata(result: dict[str, Any]) -> dict[str, Any]:
         key: result[key] for key in (
             "status", "verdict", "scope", "audit_id", "execution_identity", "target_tables",
             "expected_nodes", "observed_nodes", "cross_node_compared", "tables", "error_code",
-            "node_errors",
+            "node_errors", "missing_tables",
         ) if key in result
     }
     if result.get("status") != "success":
