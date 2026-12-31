@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from agent_data_mcp import __version__
 from agent_data_mcp.config import get_settings
 from agent_data_mcp.dependencies import build_container
+from agent_data_mcp.row_policy_audit import project_row_policy_metadata
 from agent_data_mcp.tools.service import DataMcpService
 
 settings = get_settings()
@@ -348,6 +349,26 @@ def agent_inspect_ck_subjects_by_table(
     if not include_table_presence:
         result = {key: value for key, value in result.items() if key != "table_presence"}
     return _audit_http_result(result, response)
+
+
+@app.post("/agent/inspect-ck-row-policies-by-table", dependencies=[Depends(require_internal_http_auth)])
+def agent_inspect_ck_row_policies_by_table(request: SubjectsByTableRequest, response: Response) -> dict[str, Any]:
+    return _audit_http_result(project_row_policy_metadata(_read_ck_row_policies(request)), response)
+
+
+@app.post("/agent/deliver-ck-row-policy-details", dependencies=[Depends(require_internal_http_auth)])
+def agent_deliver_ck_row_policy_details(request: SubjectsByTableRequest, response: Response) -> dict[str, Any]:
+    return _audit_http_result(_read_ck_row_policies(request), response)
+
+
+def _read_ck_row_policies(request: SubjectsByTableRequest) -> dict[str, Any]:
+    return service.inspect_ck_row_policies_by_table(
+        request.request_user_union_id,
+        request.request_user_open_id,
+        request.request_lark_app_id,
+        request.target_tables,
+        audit_context=request.audit_context(),
+    )
 
 
 @app.post(

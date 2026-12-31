@@ -1,11 +1,13 @@
 import hashlib
 from collections import OrderedDict
+from collections.abc import Callable
 from datetime import UTC, datetime
 from threading import Lock
 from typing import Any
 
 from pydantic import ValidationError
 
+from agent_data_mcp.access_audit import AccessInspectionAuditor
 from agent_data_mcp.audit.logger import AuditEvent, audit_logger
 from agent_data_mcp.credentials.base import (
     CredentialBackendUnavailable,
@@ -57,6 +59,7 @@ from agent_data_mcp.result_context import (
     attach_returned_columns,
     canonical_result_context,
 )
+from agent_data_mcp.row_policy_audit import inspect_row_policies
 from agent_data_mcp.source_version import (
     SourceVersionObservation,
     SourceVersionProvider,
@@ -213,6 +216,36 @@ class DataMcpService:
         audit_context: AuditContext | None = None,
     ) -> dict[str, Any]:
         """Return scoped access holders without exposing arbitrary access-metadata SQL."""
+        return self._inspect_ck_tables(
+            request_user_union_id, request_user_open_id, request_lark_app_id, target_tables,
+            audit_context, "ck_access_subjects_by_table",
+            lambda auditor, tables: auditor.subjects_by_table(target_tables=tables),
+        )
+
+    def inspect_ck_row_policies_by_table(
+        self,
+        request_user_union_id: str,
+        request_user_open_id: str | None,
+        request_lark_app_id: str | None,
+        target_tables: list[str],
+        audit_context: AuditContext | None = None,
+    ) -> dict[str, Any]:
+        """Inventory exact-table and database-wide row policies under the caller's CK identity."""
+        return self._inspect_ck_tables(
+            request_user_union_id, request_user_open_id, request_lark_app_id, target_tables,
+            audit_context, "ck_row_policies_by_table", inspect_row_policies,
+        )
+
+    def _inspect_ck_tables(
+        self,
+        request_user_union_id: str,
+        request_user_open_id: str | None,
+        request_lark_app_id: str | None,
+        target_tables: list[str],
+        audit_context: AuditContext | None,
+        event_type: str,
+        inspect: Callable[[AccessInspectionAuditor, list[str]], dict[str, Any]],
+    ) -> dict[str, Any]:
         user_or_error = self._build_user_context(
             request_user_union_id, request_user_open_id, request_lark_app_id
         )
@@ -224,7 +257,7 @@ class DataMcpService:
         if policy_error is not None:
             self._emit_access_inspection_audit(
                 user_or_error,
-                "ck_access_subjects_by_table",
+                event_type,
                 policy_error,
                 audit_context,
                 target_tables=target_tables,
@@ -234,7 +267,7 @@ class DataMcpService:
         if rate_error is not None:
             self._emit_access_inspection_audit(
                 user_or_error,
-                "ck_access_subjects_by_table",
+                event_type,
                 rate_error,
                 audit_context,
                 target_tables=target_tables,
@@ -244,7 +277,7 @@ class DataMcpService:
         if isinstance(auditor_or_error, dict):
             self._emit_access_inspection_audit(
                 user_or_error,
-                "ck_access_subjects_by_table",
+                event_type,
                 auditor_or_error,
                 audit_context,
                 target_tables=target_tables,
@@ -252,12 +285,12 @@ class DataMcpService:
             return auditor_or_error
         auditor = auditor_or_error
         try:
-            result = auditor.subjects_by_table(target_tables=target_tables)
+            result = inspect(auditor, target_tables)
         except (TypeError, ValueError) as exc:
             invalid = self._access_audit_input_error("invalid_access_inspection_scope", str(exc))
             self._emit_access_inspection_audit(
                 user_or_error,
-                "ck_access_subjects_by_table",
+                event_type,
                 invalid,
                 audit_context,
                 target_tables=target_tables,
@@ -265,7 +298,7 @@ class DataMcpService:
             return invalid
         self._emit_access_inspection_audit(
             user_or_error,
-            "ck_access_subjects_by_table",
+            event_type,
             result,
             audit_context,
             target_tables=target_tables,

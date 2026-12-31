@@ -574,7 +574,13 @@ class AccessInspectionAuditor:
             return None, base
         return snapshots, base
 
-    def _query(self, target: ClickHouseJdbcTarget, sql: str) -> list[dict[str, Any]]:
+    def query_direct(self, target: ClickHouseJdbcTarget, sql: str) -> list[dict[str, Any]]:
+        return self._query(target, sql, direct=True)
+
+    def _query(
+        self, target: ClickHouseJdbcTarget, sql: str, *, direct: bool = False,
+    ) -> list[dict[str, Any]]:
+        options = {"direct_target": True, "max_response_bytes": 8 * 1024 * 1024} if direct else {}
         payload = self.fetch(
             target,
             sql,
@@ -585,6 +591,7 @@ class AccessInspectionAuditor:
                 "max_result_rows": str(self.settings.access_audit_max_rows),
                 "result_overflow_mode": "throw",
             },
+            **options,
         )
         data = payload.get("data")
         if not isinstance(data, list):
@@ -1366,7 +1373,9 @@ def _resource_classifications(
     )
 
 
-def _parse_distributed_target(engine_full: str) -> tuple[str, str] | None:
+def _parse_distributed_target(
+    engine_full: str, *, expected_cluster: str | None = None,
+) -> tuple[str, str] | None:
     try:
         expression = parse_one_sql(f"SELECT {engine_full}", "clickhouse").expressions[0]
     except Exception:  # noqa: BLE001 - unsupported macro/expression is intentionally unclassified
@@ -1374,9 +1383,24 @@ def _parse_distributed_target(engine_full: str) -> tuple[str, str] | None:
     if not isinstance(expression, exp.Anonymous) or str(expression.this).lower() != "distributed":
         return None
     arguments = expression.expressions
-    if len(arguments) < 3 or not all(isinstance(value, exp.Literal) for value in arguments[1:3]):
+    if len(arguments) < 3:
         return None
-    return (str(arguments[1].this), str(arguments[2].this))
+    if expected_cluster is None:
+        if not all(isinstance(value, exp.Literal) for value in arguments[1:3]):
+            return None
+        return (str(arguments[1].this), str(arguments[2].this))
+
+    def identifier(value: exp.Expression) -> str | None:
+        if isinstance(value, exp.Literal) and value.is_string:
+            return str(value.this)
+        if isinstance(value, exp.Column) and not value.table and not value.db:
+            return value.name
+        return None
+
+    cluster, database, table = (identifier(value) for value in arguments[:3])
+    if cluster != expected_cluster or not database or not table:
+        return None
+    return database, table
 
 
 def _quote_literal(value: str) -> str:

@@ -1000,7 +1000,7 @@ def test_access_inspection_allows_owner_schedule_and_rejects_union_outside_allow
     assert schedule["verdict"] == "consistent"
 
 
-def test_union_allowlist_gates_all_three_audit_tools() -> None:
+def test_union_allowlist_gates_audit_tools() -> None:
     service = _service_with_auditor()
     common = {
         "request_user_union_id": "on_not_allowed",
@@ -1021,6 +1021,11 @@ def test_union_allowlist_gates_all_three_audit_tools() -> None:
             target_tables=["demo.orders"],
             audit_context=human_context,
         ),
+        service.inspect_ck_row_policies_by_table(
+            **common,
+            target_tables=["demo.orders"],
+            audit_context=human_context,
+        ),
         service.inspect_ck_resources_by_subject(
             **common,
             target_accounts=["reader"],
@@ -1035,7 +1040,7 @@ def test_union_allowlist_gates_all_three_audit_tools() -> None:
 
     assert [result["error_code"] for result in results] == [
         "access_audit_union_id_not_allowed",
-    ] * 3
+    ] * 4
 
 
 @pytest.mark.parametrize(
@@ -1251,7 +1256,7 @@ class SyntheticCluster:
         self.modify = lambda node, sql, payload: payload
         self.topology_calls = 0
 
-    def fetch(self, target, sql, query_id, timeout, settings):
+    def fetch(self, target, sql, query_id, timeout, settings, **options):
         assert (target.user, target.password, target.database) == (ENTRY.user, ENTRY.password, ENTRY.database)
         assert settings["result_overflow_mode"] == "throw"
         assert "clusterAllReplicas" not in sql and "remote(" not in sql
@@ -1289,6 +1294,10 @@ class SyntheticCluster:
                 records = snapshot["grants"]
             elif "system.users" in sql:
                 records = snapshot["users"]
+            elif "system.row_policies" in sql:
+                assert options.get("direct_target") is True
+                pairs = set(re.findall(r"\('([^']+)', '([^']*)'\)", sql))
+                records = [row for row in snapshot["row_policies"] if (row["database"], row["table"]) in pairs]
             elif "system.tables" in sql:
                 records = snapshot["tables"]
                 if "engine = 'Distributed'" in sql:
